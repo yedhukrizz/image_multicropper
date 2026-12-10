@@ -683,31 +683,25 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.restore();
     }
 
-    // Draw active freehand Slice lasso
+    // Draw active freehand Slice stroke
     if (isSlicing && slicePoints.length > 1) {
       ctx.save();
       ctx.shadowColor = '#D4FF00';
       ctx.shadowBlur = 16 / scale;
       ctx.strokeStyle = '#FF0055';
-      ctx.lineWidth = 3.5 / scale;
-      ctx.setLineDash([10 / scale, 6 / scale]);
-      ctx.fillStyle = 'rgba(255, 0, 85, 0.14)';
+      ctx.lineWidth = 5 / scale;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.beginPath();
       ctx.moveTo(slicePoints[0].x, slicePoints[0].y);
       for (let p = 1; p < slicePoints.length; p++) {
         ctx.lineTo(slicePoints[p].x, slicePoints[p].y);
       }
-      ctx.fill();
       ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = '#D4FF00';
-      ctx.beginPath();
-      ctx.arc(slicePoints[0].x, slicePoints[0].y, 6 / scale, 0, Math.PI * 2);
-      ctx.fill();
       ctx.restore();
     }
 
-    // Draw animated Slice lasso slash flash
+    // Draw animated Slice slash flash
     if (sliceEffect && sliceEffect.points.length > 1) {
       const p = sliceEffect.progress;
       const alpha = Math.max(0, 1 - p);
@@ -717,15 +711,16 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.shadowBlur = (32 * (1 - p) + 8) / scale;
       ctx.strokeStyle = '#FFFFFF';
       ctx.lineWidth = ((12 * (1 - p)) + 2) / scale;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.beginPath();
       ctx.moveTo(sliceEffect.points[0].x, sliceEffect.points[0].y);
       for (let i = 1; i < sliceEffect.points.length; i++) {
         ctx.lineTo(sliceEffect.points[i].x, sliceEffect.points[i].y);
       }
-      ctx.closePath();
       ctx.stroke();
 
-      // Animated spark rings along the slice lasso
+      // Animated spark rings along the slice stroke
       const step = Math.max(1, Math.floor(sliceEffect.points.length / 4));
       for (let i = 0; i < sliceEffect.points.length; i += step) {
         const pt = sliceEffect.points[i];
@@ -1086,11 +1081,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       setIsSlicing(false);
       const pts = [...slicePoints];
       setSlicePoints([]);
-      if (pts.length >= 3) {
-        const b = getLassoBounds(pts);
-        if (b.w > 8 && b.h > 8) {
-          performLassoSlice(pts);
-        }
+      if (pts.length >= 2) {
+        performLassoSlice(pts);
       }
       return;
     }
@@ -1224,7 +1216,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     requestAnimationFrame(step);
   };
 
-  const splitMaskByLassoPoly = (
+  const splitMaskByStroke = (
     baseId: string,
     baseName: string | undefined,
     bx: number,
@@ -1232,87 +1224,125 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     mw: number,
     mh: number,
     srcMask: Uint8Array,
-    slicePoly: { x: number; y: number }[],
-    sliceBounds: { x: number; y: number; w: number; h: number }
-  ): [LassoRegion, LassoRegion] | null => {
-    // Quick bounding-box overlap check: only slice selections we actually drew over
-    if (
-      bx + mw < sliceBounds.x ||
-      bx > sliceBounds.x + sliceBounds.w ||
-      by + mh < sliceBounds.y ||
-      by > sliceBounds.y + sliceBounds.h
-    ) {
-      return null;
-    }
+    strokePts: { x: number; y: number }[],
+    cutRadius: number
+  ): LassoRegion[] | null => {
+    const work = new Uint8Array(srcMask);
+    let erased = 0;
+    const rSq = cutRadius * cutRadius;
 
-    const maskIn = new Uint8Array(mw * mh);
-    const maskOut = new Uint8Array(mw * mh);
-    let inMinX = mw, inMinY = mh, inMaxX = -1, inMaxY = -1, inCount = 0;
-    let outMinX = mw, outMinY = mh, outMaxX = -1, outMaxY = -1, outCount = 0;
+    // Erase pixels along each segment of the drawn stroke
+    for (let s = 0; s < strokePts.length - 1; s++) {
+      const p0 = strokePts[s];
+      const p1 = strokePts[s + 1];
+      const segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
+      const steps = Math.max(1, Math.ceil(segLen / Math.max(1, cutRadius * 0.5)));
 
-    for (let py = 0; py < mh; py++) {
-      const wy = by + py;
-      const rowInSliceY = wy >= sliceBounds.y && wy <= sliceBounds.y + sliceBounds.h;
-      for (let px = 0; px < mw; px++) {
-        const idx = py * mw + px;
-        if (srcMask[idx] === 0) continue;
-        const wx = bx + px;
-        const inside =
-          rowInSliceY &&
-          wx >= sliceBounds.x &&
-          wx <= sliceBounds.x + sliceBounds.w &&
-          isPointInPolygon({ x: wx, y: wy }, slicePoly);
+      for (let t = 0; t <= steps; t++) {
+        const frac = t / steps;
+        const cx = p0.x + (p1.x - p0.x) * frac - bx;
+        const cy = p0.y + (p1.y - p0.y) * frac - by;
 
-        if (inside) {
-          maskIn[idx] = 1;
-          inCount++;
-          if (px < inMinX) inMinX = px;
-          if (px > inMaxX) inMaxX = px;
-          if (py < inMinY) inMinY = py;
-          if (py > inMaxY) inMaxY = py;
-        } else {
-          maskOut[idx] = 1;
-          outCount++;
-          if (px < outMinX) outMinX = px;
-          if (px > outMaxX) outMaxX = px;
-          if (py < outMinY) outMinY = py;
-          if (py > outMaxY) outMaxY = py;
+        if (cx + cutRadius < 0 || cx - cutRadius >= mw || cy + cutRadius < 0 || cy - cutRadius >= mh) continue;
+
+        const minPx = Math.max(0, Math.floor(cx - cutRadius));
+        const maxPx = Math.min(mw - 1, Math.ceil(cx + cutRadius));
+        const minPy = Math.max(0, Math.floor(cy - cutRadius));
+        const maxPy = Math.min(mh - 1, Math.ceil(cy + cutRadius));
+
+        for (let py = minPy; py <= maxPy; py++) {
+          const dy = py - cy;
+          for (let px = minPx; px <= maxPx; px++) {
+            const dx = px - cx;
+            if (dx * dx + dy * dy <= rSq) {
+              const idx = py * mw + px;
+              if (work[idx] !== 0) {
+                work[idx] = 0;
+                erased++;
+              }
+            }
+          }
         }
       }
     }
 
-    // Must meaningfully split into two pieces (not 0% or 100%)
-    if (inCount < 16 || outCount < 16 || inMaxX < inMinX || outMaxX < outMinX) {
-      return null;
+    if (erased === 0) return null;
+
+    // Find resulting connected components in work mask
+    const total = mw * mh;
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    const parts: { minX: number; minY: number; maxX: number; maxY: number; indices: number[] }[] = [];
+
+    for (let i = 0; i < total; i++) {
+      if (work[i] === 0 || visited[i]) continue;
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = i;
+      visited[i] = 1;
+      const indices: number[] = [];
+      let minX = mw, minY = mh, maxX = -1, maxY = -1;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        indices.push(cur);
+        const px = cur % mw;
+        const py = (cur - px) / mw;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = py + dy;
+          if (ny < 0 || ny >= mh) continue;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = px + dx;
+            if (nx < 0 || nx >= mw) continue;
+            const nIdx = ny * mw + nx;
+            if (work[nIdx] !== 0 && !visited[nIdx]) {
+              visited[nIdx] = 1;
+              queue[tail++] = nIdx;
+            }
+          }
+        }
+      }
+
+      if (indices.length >= 16) {
+        parts.push({ minX, minY, maxX, maxY, indices });
+      }
     }
 
-    const buildRegion = (
-      fullMask: Uint8Array,
-      minX: number, minY: number, maxX: number, maxY: number,
-      suffix: string
-    ): LassoRegion | null => {
-      const rw = maxX - minX + 1;
-      const rh = maxY - minY + 1;
+    if (parts.length < 2) return null;
+
+    // Sort left-to-right, top-to-bottom
+    parts.sort((a, b) => (Math.abs(a.minY - b.minY) > 24 ? a.minY - b.minY : a.minX - b.minX));
+
+    const results: LassoRegion[] = [];
+    const stamp = Date.now();
+    parts.forEach((part, idx) => {
+      const rw = part.maxX - part.minX + 1;
+      const rh = part.maxY - part.minY + 1;
       const cropped = new Uint8Array(rw * rh);
-      for (let py = 0; py < rh; py++) {
-        for (let px = 0; px < rw; px++) {
-          cropped[py * rw + px] = fullMask[(minY + py) * mw + (minX + px)];
-        }
+      for (const cur of part.indices) {
+        const px = cur % mw - part.minX;
+        const py = ((cur - (cur % mw)) / mw) - part.minY;
+        cropped[py * rw + px] = 1;
       }
-      const pts = traceContour(cropped, rw, rh, bx + minX, by + minY);
-      if (pts.length < 3) return null;
-      return {
-        id: `${baseId}-${suffix}-${Date.now()}`,
-        points: pts,
-        pixelMask: { w: rw, h: rh, mask: cropped },
-        name: baseName ? `${baseName} (${suffix})` : undefined
-      };
-    };
+      const pts = traceContour(cropped, rw, rh, bx + part.minX, by + part.minY);
+      if (pts.length >= 3) {
+        const suffix = String.fromCharCode(65 + idx);
+        results.push({
+          id: `${baseId}-${suffix}-${stamp}-${idx}`,
+          points: pts,
+          pixelMask: { w: rw, h: rh, mask: cropped },
+          name: baseName ? `${baseName} (${suffix})` : undefined
+        });
+      }
+    });
 
-    const partA = buildRegion(maskIn, inMinX, inMinY, inMaxX, inMaxY, 'A');
-    const partB = buildRegion(maskOut, outMinX, outMinY, outMaxX, outMaxY, 'B');
-    if (partA && partB) return [partA, partB];
-    return null;
+    return results.length >= 2 ? results : null;
   };
 
   const rasterizePolygonMask = (poly: { x: number; y: number }[], bx: number, by: number, bw: number, bh: number) => {
@@ -1330,8 +1360,15 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     return { mw, mh, mask };
   };
 
-  const performLassoSlice = (slicePoly: { x: number; y: number }[]) => {
-    const sliceBounds = getLassoBounds(slicePoly);
+  const performLassoSlice = (strokePts: { x: number; y: number }[]) => {
+    const cutRadius = Math.min(8, Math.max(3, 4 / scale));
+    const rawBounds = getLassoBounds(strokePts);
+    const sliceBounds = {
+      x: rawBounds.x - cutRadius,
+      y: rawBounds.y - cutRadius,
+      w: rawBounds.w + cutRadius * 2,
+      h: rawBounds.h + cutRadius * 2
+    };
     let changed = false;
     const nextLassos: LassoRegion[] = [];
     const nextRects: Rect[] = [];
@@ -1350,18 +1387,18 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       }
 
       if (l.pixelMask) {
-        const res = splitMaskByLassoPoly(l.id, l.name, b.x, b.y, l.pixelMask.w, l.pixelMask.h, l.pixelMask.mask, slicePoly, sliceBounds);
+        const res = splitMaskByStroke(l.id, l.name, b.x, b.y, l.pixelMask.w, l.pixelMask.h, l.pixelMask.mask, strokePts, cutRadius);
         if (res) {
-          nextLassos.push(res[0], res[1]);
+          nextLassos.push(...res);
           changed = true;
         } else {
           nextLassos.push(l);
         }
       } else {
         const { mw, mh, mask } = rasterizePolygonMask(l.points, b.x, b.y, b.w, b.h);
-        const res = splitMaskByLassoPoly(l.id, l.name, b.x, b.y, mw, mh, mask, slicePoly, sliceBounds);
+        const res = splitMaskByStroke(l.id, l.name, b.x, b.y, mw, mh, mask, strokePts, cutRadius);
         if (res) {
-          nextLassos.push(res[0], res[1]);
+          nextLassos.push(...res);
           changed = true;
         } else {
           nextLassos.push(l);
@@ -1382,16 +1419,16 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       const mw = Math.max(1, Math.ceil(r.w));
       const mh = Math.max(1, Math.ceil(r.h));
       const mask = new Uint8Array(mw * mh).fill(1);
-      const res = splitMaskByLassoPoly(r.id, r.name, r.x, r.y, mw, mh, mask, slicePoly, sliceBounds);
+      const res = splitMaskByStroke(r.id, r.name, r.x, r.y, mw, mh, mask, strokePts, cutRadius);
       if (res) {
-        nextLassos.push(res[0], res[1]);
+        nextLassos.push(...res);
         changed = true;
       } else {
         nextRects.push(r);
       }
     });
 
-    triggerSliceAnimation(slicePoly);
+    triggerSliceAnimation(strokePts);
     if (changed) {
       pushHistory(nextRects, guides, texts, nextLassos);
       setSelectedItem(null);
