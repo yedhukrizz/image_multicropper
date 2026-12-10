@@ -114,7 +114,6 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const [isPanning, setIsPanning] = useState(false);
   const [isFitToPage, setIsFitToPage] = useState(false);
   const [isAnimatingFit, setIsAnimatingFit] = useState(false);
-  const [isAboutClosing, setIsAboutClosing] = useState(false);
   const [startPos, setStartPos] = useState({ x: 0, y: 0 });
   const [currentMousePos, setCurrentMousePos] = useState({ x: 0, y: 0 });
   const [draggingGuideId, setDraggingGuideId] = useState<string | null>(null);
