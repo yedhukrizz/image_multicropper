@@ -683,13 +683,13 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.restore();
     }
 
-    // Draw active freehand Slice stroke
+    // Draw active freehand Slice stroke (thin precision line)
     if (isSlicing && slicePoints.length > 1) {
       ctx.save();
       ctx.shadowColor = '#D4FF00';
-      ctx.shadowBlur = 16 / scale;
+      ctx.shadowBlur = 8 / scale;
       ctx.strokeStyle = '#FF0055';
-      ctx.lineWidth = 5 / scale;
+      ctx.lineWidth = 2 / scale;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.beginPath();
@@ -1224,94 +1224,133 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     mw: number,
     mh: number,
     srcMask: Uint8Array,
-    strokePts: { x: number; y: number }[],
-    cutRadius: number
+    strokePts: { x: number; y: number }[]
   ): LassoRegion[] | null => {
-    const work = new Uint8Array(srcMask);
-    let erased = 0;
-    const rSq = cutRadius * cutRadius;
+    const total = mw * mh;
+    const barrier = new Uint8Array(total);
+    let touched = false;
 
-    // Erase pixels along each segment of the drawn stroke
+    // 1. Mark a 1px continuous barrier along the drawn stroke (no padding/margin)
     for (let s = 0; s < strokePts.length - 1; s++) {
       const p0 = strokePts[s];
       const p1 = strokePts[s + 1];
       const segLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-      const steps = Math.max(1, Math.ceil(segLen / Math.max(1, cutRadius * 0.5)));
+      const steps = Math.max(1, Math.ceil(segLen * 2.5));
 
       for (let t = 0; t <= steps; t++) {
         const frac = t / steps;
         const cx = p0.x + (p1.x - p0.x) * frac - bx;
         const cy = p0.y + (p1.y - p0.y) * frac - by;
+        const px = Math.round(cx);
+        const py = Math.round(cy);
 
-        if (cx + cutRadius < 0 || cx - cutRadius >= mw || cy + cutRadius < 0 || cy - cutRadius >= mh) continue;
-
-        const minPx = Math.max(0, Math.floor(cx - cutRadius));
-        const maxPx = Math.min(mw - 1, Math.ceil(cx + cutRadius));
-        const minPy = Math.max(0, Math.floor(cy - cutRadius));
-        const maxPy = Math.min(mh - 1, Math.ceil(cy + cutRadius));
-
-        for (let py = minPy; py <= maxPy; py++) {
-          const dy = py - cy;
-          for (let px = minPx; px <= maxPx; px++) {
-            const dx = px - cx;
-            if (dx * dx + dy * dy <= rSq) {
-              const idx = py * mw + px;
-              if (work[idx] !== 0) {
-                work[idx] = 0;
-                erased++;
-              }
-            }
+        // Mark pixel + 1 cardinal neighbor if needed so 4-connected BFS cannot leak diagonally
+        const coords = [
+          [px, py],
+          [Math.floor(cx), Math.floor(cy)],
+          [Math.ceil(cx), Math.floor(cy)]
+        ];
+        for (const [qx, qy] of coords) {
+          if (qx >= 0 && qx < mw && qy >= 0 && qy < mh) {
+            const idx = qy * mw + qx;
+            if (srcMask[idx] !== 0) touched = true;
+            barrier[idx] = 1;
           }
         }
       }
     }
 
-    if (erased === 0) return null;
+    if (!touched) return null;
 
-    // Find resulting connected components in work mask
-    const total = mw * mh;
-    const visited = new Uint8Array(total);
+    // 2. Label connected components separated by the 1px barrier (4-connected so 1px line is watertight)
+    const compId = new Int32Array(total);
     const queue = new Int32Array(total);
-    const parts: { minX: number; minY: number; maxX: number; maxY: number; indices: number[] }[] = [];
+    let numComps = 0;
 
     for (let i = 0; i < total; i++) {
-      if (work[i] === 0 || visited[i]) continue;
+      if (srcMask[i] === 0 || barrier[i] !== 0 || compId[i] !== 0) continue;
+      numComps++;
       let head = 0;
       let tail = 0;
       queue[tail++] = i;
-      visited[i] = 1;
-      const indices: number[] = [];
-      let minX = mw, minY = mh, maxX = -1, maxY = -1;
+      compId[i] = numComps;
 
       while (head < tail) {
         const cur = queue[head++];
-        indices.push(cur);
         const px = cur % mw;
         const py = (cur - px) / mw;
-        if (px < minX) minX = px;
-        if (px > maxX) maxX = px;
-        if (py < minY) minY = py;
-        if (py > maxY) maxY = py;
-
-        for (let dy = -1; dy <= 1; dy++) {
-          const ny = py + dy;
-          if (ny < 0 || ny >= mh) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            if (dx === 0 && dy === 0) continue;
-            const nx = px + dx;
-            if (nx < 0 || nx >= mw) continue;
-            const nIdx = ny * mw + nx;
-            if (work[nIdx] !== 0 && !visited[nIdx]) {
-              visited[nIdx] = 1;
-              queue[tail++] = nIdx;
-            }
-          }
+        if (px > 0) {
+          const n = cur - 1;
+          if (srcMask[n] !== 0 && barrier[n] === 0 && compId[n] === 0) { compId[n] = numComps; queue[tail++] = n; }
+        }
+        if (px + 1 < mw) {
+          const n = cur + 1;
+          if (srcMask[n] !== 0 && barrier[n] === 0 && compId[n] === 0) { compId[n] = numComps; queue[tail++] = n; }
+        }
+        if (py > 0) {
+          const n = cur - mw;
+          if (srcMask[n] !== 0 && barrier[n] === 0 && compId[n] === 0) { compId[n] = numComps; queue[tail++] = n; }
+        }
+        if (py + 1 < mh) {
+          const n = cur + mw;
+          if (srcMask[n] !== 0 && barrier[n] === 0 && compId[n] === 0) { compId[n] = numComps; queue[tail++] = n; }
         }
       }
+    }
 
-      if (indices.length >= 16) {
-        parts.push({ minX, minY, maxX, maxY, indices });
+    if (numComps < 2) return null;
+
+    // 3. Zero-loss restoration: assign every barrier pixel back to its adjacent component (no pixels lost!)
+    let qHead = 0;
+    let qTail = 0;
+    for (let i = 0; i < total; i++) {
+      if (compId[i] > 0) queue[qTail++] = i;
+    }
+    while (qHead < qTail) {
+      const cur = queue[qHead++];
+      const id = compId[cur];
+      const px = cur % mw;
+      const py = (cur - px) / mw;
+      if (px > 0) {
+        const n = cur - 1;
+        if (srcMask[n] !== 0 && compId[n] === 0) { compId[n] = id; queue[qTail++] = n; }
       }
+      if (px + 1 < mw) {
+        const n = cur + 1;
+        if (srcMask[n] !== 0 && compId[n] === 0) { compId[n] = id; queue[qTail++] = n; }
+      }
+      if (py > 0) {
+        const n = cur - mw;
+        if (srcMask[n] !== 0 && compId[n] === 0) { compId[n] = id; queue[qTail++] = n; }
+      }
+      if (py + 1 < mh) {
+        const n = cur + mw;
+        if (srcMask[n] !== 0 && compId[n] === 0) { compId[n] = id; queue[qTail++] = n; }
+      }
+    }
+
+    // 4. Collect bounding boxes & pixel lists per component
+    const parts: { minX: number; minY: number; maxX: number; maxY: number; indices: number[] }[] = [];
+    const partMap = new Map<number, { minX: number; minY: number; maxX: number; maxY: number; indices: number[] }>();
+    for (let i = 0; i < total; i++) {
+      const id = compId[i];
+      if (id <= 0) continue;
+      const px = i % mw;
+      const py = (i - px) / mw;
+      let p = partMap.get(id);
+      if (!p) {
+        p = { minX: px, minY: py, maxX: px, maxY: py, indices: [] };
+        partMap.set(id, p);
+      }
+      p.indices.push(i);
+      if (px < p.minX) p.minX = px;
+      if (px > p.maxX) p.maxX = px;
+      if (py < p.minY) p.minY = py;
+      if (py > p.maxY) p.maxY = py;
+    }
+
+    for (const p of partMap.values()) {
+      if (p.indices.length >= 16) parts.push(p);
     }
 
     if (parts.length < 2) return null;
@@ -1361,13 +1400,12 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   };
 
   const performLassoSlice = (strokePts: { x: number; y: number }[]) => {
-    const cutRadius = Math.min(8, Math.max(3, 4 / scale));
     const rawBounds = getLassoBounds(strokePts);
     const sliceBounds = {
-      x: rawBounds.x - cutRadius,
-      y: rawBounds.y - cutRadius,
-      w: rawBounds.w + cutRadius * 2,
-      h: rawBounds.h + cutRadius * 2
+      x: rawBounds.x - 1,
+      y: rawBounds.y - 1,
+      w: rawBounds.w + 2,
+      h: rawBounds.h + 2
     };
     let changed = false;
     const nextLassos: LassoRegion[] = [];
@@ -1387,7 +1425,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       }
 
       if (l.pixelMask) {
-        const res = splitMaskByStroke(l.id, l.name, b.x, b.y, l.pixelMask.w, l.pixelMask.h, l.pixelMask.mask, strokePts, cutRadius);
+        const res = splitMaskByStroke(l.id, l.name, b.x, b.y, l.pixelMask.w, l.pixelMask.h, l.pixelMask.mask, strokePts);
         if (res) {
           nextLassos.push(...res);
           changed = true;
@@ -1396,7 +1434,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         }
       } else {
         const { mw, mh, mask } = rasterizePolygonMask(l.points, b.x, b.y, b.w, b.h);
-        const res = splitMaskByStroke(l.id, l.name, b.x, b.y, mw, mh, mask, strokePts, cutRadius);
+        const res = splitMaskByStroke(l.id, l.name, b.x, b.y, mw, mh, mask, strokePts);
         if (res) {
           nextLassos.push(...res);
           changed = true;
@@ -1419,7 +1457,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       const mw = Math.max(1, Math.ceil(r.w));
       const mh = Math.max(1, Math.ceil(r.h));
       const mask = new Uint8Array(mw * mh).fill(1);
-      const res = splitMaskByStroke(r.id, r.name, r.x, r.y, mw, mh, mask, strokePts, cutRadius);
+      const res = splitMaskByStroke(r.id, r.name, r.x, r.y, mw, mh, mask, strokePts);
       if (res) {
         nextLassos.push(...res);
         changed = true;
