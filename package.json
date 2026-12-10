@@ -1,0 +1,52 @@
+{
+  "name": "image-multicropper",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "lint": "oxlint",
+    "preview": "vite preview",
+    "electron:start": "electron .",
+    "electron:build": "vite build && electron-builder --win portable",
+    "build:exe": "npm run electron:build"
+  },
+  "build": {
+    "npmRebuild": false,
+    "appId": "com.ykd2741.multicropper",
+    "productName": "Multi Cropper",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ]
+    }
+  },
+  "dependencies": {
+    "framer-motion": "^13.4.0",
+    "lucide-react": "^1.47.0",
+    "pdfjs-dist": "^3.11.174",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "react-pdf": "^11.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "@types/react": "^19.2.18",
+    "@types/react-dom": "^19.2.7",
+    "@vitejs/plugin-react": "^4.7.0",
+    "electron": "^44.4.2",
+    "electron-builder": "^24.13.3",
+    "oxlint": "^1.81.0",
+    "typescript": "~6.0.2",
+    "vite": "^5.4.21"
+  }
+}

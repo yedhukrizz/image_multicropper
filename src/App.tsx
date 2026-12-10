@@ -1,0 +1,1636 @@
+import { useState, useRef, useEffect, useCallback } from 'react';
+import './App.css';
+import * as pdfjsLib from 'pdfjs-dist';
+import { MousePointer2, Square, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw } from 'lucide-react';
+import { motion, AnimatePresence } from 'framer-motion';
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
+
+type Mode = 'select' | 'rect' | 'guide' | 'text' | 'pan';
+type HandleType = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'r' | 'b' | 'l' | 'move';
+
+export interface Rect {
+  id: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  name?: string;
+}
+
+export interface Guide {
+  id: string;
+  type: 'h' | 'v';
+  pos: number;
+}
+
+export interface TextNode {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  bgColor?: string;
+  textColor?: string;
+  fontSize?: number;
+  fontFamily?: string;
+}
+
+interface HistoryState {
+  rects: Rect[];
+  guides: Guide[];
+  texts: TextNode[];
+}
+
+interface HoverState {
+  rectId: string;
+  handle: HandleType;
+}
+
+interface DragState {
+  rectId?: string;
+  textId?: string;
+  handle: HandleType | 'text-move';
+  startPos: { x: number, y: number };
+  startRect?: Rect;
+  startText?: TextNode;
+}
+
+export interface TabData {
+  id: string;
+  name: string;
+}
+
+function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileLoaded?: (name: string) => void, tabsUI?: React.ReactNode }) {
+  const [isBooting, setIsBooting] = useState(true);
+  const [bootFade, setBootFade] = useState(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 768 : true
+  );
+  const [isAboutOpen, setIsAboutOpen] = useState(false);
+
+  useEffect(() => {
+    const timer1 = setTimeout(() => setBootFade(true), 1500);
+    const timer2 = setTimeout(() => setIsBooting(false), 2700);
+    return () => { clearTimeout(timer1); clearTimeout(timer2); };
+  }, []);
+
+  const [imageSrc, setImageSrc] = useState<string | null>(null);
+  const [imageObj, setImageObj] = useState<HTMLImageElement | null>(null);
+  const [isPdf, setIsPdf] = useState(false);
+  const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
+  const [pdfPageNum, setPdfPageNum] = useState<number>(1);
+  const [cachedPdfPageNum, setCachedPdfPageNum] = useState<number>(-1);
+  const [pageCache, setPageCache] = useState<Record<number, string>>({});
+  
+  // 3D Transition State
+  const [transitionState, setTransitionState] = useState<'idle' | 'next' | 'prev'>('idle');
+  const [snapshotImg, setSnapshotImg] = useState<string | null>(null);
+  const [noAnim, setNoAnim] = useState(false);
+  const [isPdfRendering, setIsPdfRendering] = useState(false);
+  const pageStatesRef = useRef<Record<number, { rects: Rect[], guides: Guide[], texts: TextNode[], history: HistoryState[], historyIndex: number }>>({});
+  const [pendingTransitionReset, setPendingTransitionReset] = useState(false);
+
+  const [activeTextId, setActiveTextId] = useState<string | null>(null);
+  const [renamingRectId, setRenamingRectId] = useState<string | null>(null);
+  
+  const [mode, setMode] = useState<Mode>('select');
+  const [selectedItem, setSelectedItem] = useState<{ id: string, type: 'rect' | 'text' } | null>(null);
+  
+  const [rects, setRects] = useState<Rect[]>([]);
+  const [guides, setGuides] = useState<Guide[]>([]);
+  const [texts, setTexts] = useState<TextNode[]>([]);
+  
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
+  
+  // Pan and Zoom
+  const [scale, setScale] = useState(1);
+  const [panOffset, setPanOffset] = useState({ x: 0, y: 0 });
+  const [isSpaceDown, setIsSpaceDown] = useState(false);
+  const [isAltDown, setIsAltDown] = useState(false);
+  
+  const [isDrawing, setIsDrawing] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
+  const [isFitToPage, setIsFitToPage] = useState(false);
+  const [isAnimatingFit, setIsAnimatingFit] = useState(false);
+  const [isAboutClosing, setIsAboutClosing] = useState(false);
+  const [startPos, setStartPos] = useState({ x: 0, y: 0 });
+  const [currentMousePos, setCurrentMousePos] = useState({ x: 0, y: 0 });
+  const [draggingGuideId, setDraggingGuideId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const handleGlobalMouseMove = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      const btn = target.closest('.btn') as HTMLElement;
+      if (btn) {
+        const rect = btn.getBoundingClientRect();
+        btn.style.setProperty('--mouse-x', `${e.clientX - rect.left}px`);
+        btn.style.setProperty('--mouse-y', `${e.clientY - rect.top}px`);
+      }
+    };
+    document.addEventListener('mousemove', handleGlobalMouseMove);
+    return () => document.removeEventListener('mousemove', handleGlobalMouseMove);
+  }, []);
+
+  const [hoverGuideId, setHoverGuideId] = useState<string | null>(null);
+  const [hoverState, setHoverState] = useState<HoverState | null>(null);
+  const [dragState, setDragState] = useState<DragState | null>(null);
+  
+  const [gridRows, setGridRows] = useState<number>(2);
+  const [gridCols, setGridCols] = useState<number>(2);
+  const [exportFormat, setExportFormat] = useState<'png' | 'ico'>('png');
+  const [exportMode, setExportMode] = useState<'standard' | 'max'>('standard');
+  const [icoSize, setIcoSize] = useState<number>(256);
+
+  const [history, setHistory] = useState<HistoryState[]>([{ rects: [], guides: [], texts: [] }]);
+  const [historyIndex, setHistoryIndex] = useState(0);
+
+  const pushHistory = useCallback((newRects: Rect[], newGuides: Guide[], newTexts: TextNode[]) => {
+    const newHistory = history.slice(0, historyIndex + 1);
+    newHistory.push({ rects: newRects, guides: newGuides, texts: newTexts });
+    setHistory(newHistory);
+    setHistoryIndex(newHistory.length - 1);
+    setRects(newRects);
+    setGuides(newGuides);
+    setTexts(newTexts);
+  }, [history, historyIndex]);
+
+  const undo = () => {
+    if (historyIndex > 0) {
+      const idx = historyIndex - 1;
+      setHistoryIndex(idx);
+      setRects(history[idx].rects);
+      setGuides(history[idx].guides);
+      setTexts(history[idx].texts);
+      setSelectedItem(null);
+    }
+  };
+
+  const redo = () => {
+    if (historyIndex < history.length - 1) {
+      const idx = historyIndex + 1;
+      setHistoryIndex(idx);
+      setRects(history[idx].rects);
+      setGuides(history[idx].guides);
+      setTexts(history[idx].texts);
+      setSelectedItem(null);
+    }
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (!isActive) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key.toLowerCase() === 'v') setMode('select');
+      if (e.key.toLowerCase() === 'r') setMode('rect');
+      if (e.key.toLowerCase() === 't') setMode('text');
+      if (e.key === 'Alt') setIsAltDown(true);
+      if (e.code === 'Space' && !isSpaceDown) {
+        setIsSpaceDown(true);
+        e.preventDefault();
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        redo();
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && selectedItem) {
+        if (selectedItem.type === 'rect') {
+          pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts);
+        } else {
+          pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id));
+        }
+        setSelectedItem(null);
+      }
+      if (e.key === 'ArrowLeft' && isPdf && pdfDoc && pdfPageNum > 1 && transitionState === 'idle') {
+        triggerTransition('prev', pdfPageNum - 1);
+      }
+      if (e.key === 'ArrowRight' && isPdf && pdfDoc && pdfPageNum < pdfDoc.numPages && transitionState === 'idle') {
+        triggerTransition('next', pdfPageNum + 1);
+      }
+    };
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (!isActive) return;
+      if (e.key === 'Alt') setIsAltDown(false);
+      if (e.code === 'Space') setIsSpaceDown(false);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
+  }, [isActive, isSpaceDown, selectedItem, rects, guides, texts, pushHistory, historyIndex, history]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    const onWheelNative = (e: WheelEvent) => {
+      if (!isActive) return;
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const zoomFactor = e.deltaY > 0 ? 0.9 : 1.1;
+      
+      const rect = container.getBoundingClientRect();
+      const rawX = e.clientX - rect.left;
+      const rawY = e.clientY - rect.top;
+
+      const canvasX = (rawX - panOffset.x) / scale;
+      const canvasY = (rawY - panOffset.y) / scale;
+
+      const newScale = Math.min(Math.max(scale * zoomFactor, 0.1), 10);
+      const newPanX = rawX - canvasX * newScale;
+      const newPanY = rawY - canvasY * newScale;
+
+      setScale(newScale);
+      setPanOffset({ x: newPanX, y: newPanY });
+    };
+    container.addEventListener('wheel', onWheelNative, { passive: false });
+    return () => container.removeEventListener('wheel', onWheelNative);
+  }, [isActive, scale, panOffset]);
+
+  const renderPdfPage = async (doc: pdfjsLib.PDFDocumentProxy, pageNum: number, highRes: boolean = true) => {
+    const page = await doc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: highRes ? 2.0 : 0.5 });
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    return canvas.toDataURL('image/png');
+  };
+
+  useEffect(() => {
+    const loadPdfPages = async () => {
+      if (!pdfDoc) return;
+      
+      const neededPages = [pdfPageNum - 2, pdfPageNum - 1, pdfPageNum, pdfPageNum + 1, pdfPageNum + 2];
+      
+      // Load pages sequentially so we don't spam the worker
+      for (let p of neededPages) {
+        if (p >= 1 && p <= pdfDoc.numPages && !pageCache[p]) {
+          try {
+            const url = await renderPdfPage(pdfDoc, p, true);
+            if (url) {
+              setPageCache(prev => ({ ...prev, [p]: url }));
+            }
+          } catch (e) {
+            console.error(e);
+          }
+        }
+      }
+
+      if (cachedPdfPageNum !== pdfPageNum) {
+        // Find if we have it in cache now
+        const curUrl = pageCache[pdfPageNum];
+        if (curUrl) {
+          const img = new Image();
+          img.onload = () => {
+            setImageObj(img);
+            if (scale === 1 && panOffset.x === 0 && panOffset.y === 0) {
+              calculateInitialScale(img.width, img.height);
+            }
+            setIsPdfRendering(false);
+          };
+          img.src = curUrl;
+          setCachedPdfPageNum(pdfPageNum);
+        } else {
+          // Fallback if not cached yet
+          setIsPdfRendering(true);
+        }
+      }
+    };
+    loadPdfPages();
+  }, [pdfDoc, pdfPageNum, pageCache, cachedPdfPageNum, scale, panOffset]);
+
+  useEffect(() => {
+    if (imageSrc && !isPdf) {
+      const img = new Image();
+      img.onload = () => {
+        setImageObj(img);
+        calculateInitialScale(img.width, img.height);
+      };
+      img.src = imageSrc;
+    }
+    // eslint-disable-next-line
+  }, [imageSrc, isPdf]);
+
+  const calculateInitialScale = (imgW: number, imgH: number) => {
+    if (!containerRef.current) return;
+    const containerW = containerRef.current.clientWidth - 40;
+    const containerH = containerRef.current.clientHeight - 40;
+    const scaleX = containerW / imgW;
+    const scaleY = containerH / imgH;
+    const newScale = Math.min(scaleX, scaleY, 1);
+    setScale(newScale);
+    setPanOffset({ 
+      x: (containerW - imgW * newScale) / 2, 
+      y: (containerH - imgH * newScale) / 2 
+    });
+  };
+
+  const animateToFit = (imgW: number, imgH: number) => {
+    setIsAnimatingFit(true);
+    calculateInitialScale(imgW, imgH);
+    setTimeout(() => setIsAnimatingFit(false), 400);
+  };
+
+  const closeAbout = () => {
+    setIsAboutOpen(false);
+  };
+
+  const getCarouselClass = (offset: number) => {
+    let effectiveOffset = offset;
+    if (transitionState === 'next') effectiveOffset -= 1;
+    if (transitionState === 'prev') effectiveOffset += 1;
+    
+    if (effectiveOffset < -2) return 'page-hidden-left';
+    if (effectiveOffset === -2) return 'page-far-left';
+    if (effectiveOffset === -1) return 'page-left';
+    if (effectiveOffset === 0) return 'page-center';
+    if (effectiveOffset === 1) return 'page-right';
+    if (effectiveOffset === 2) return 'page-far-right';
+    return 'page-hidden-right';
+  };
+
+  const triggerTransition = (direction: 'next' | 'prev', newPageNum: number) => {
+    // Save current page state
+    pageStatesRef.current[pdfPageNum] = { rects, guides, texts, history, historyIndex };
+
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const snap = document.createElement('canvas');
+      snap.width = canvas.width;
+      snap.height = canvas.height;
+      const ctx = snap.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#121212';
+        ctx.fillRect(0, 0, snap.width, snap.height);
+        ctx.drawImage(canvas, 0, 0);
+        setSnapshotImg(snap.toDataURL('image/png'));
+      }
+    }
+    setTransitionState(direction);
+    
+    setTimeout(() => {
+      let swapped = false;
+      const nextImgStr = pageCache[newPageNum];
+      if (nextImgStr) {
+        const img = new Image();
+        img.onload = () => {
+          setImageObj(img);
+          if (isFitToPage) animateToFit(img.width, img.height);
+        };
+        img.src = nextImgStr;
+        setCachedPdfPageNum(newPageNum);
+        swapped = true;
+      }
+
+      if (!swapped) setIsPdfRendering(true);
+
+      setPdfPageNum(newPageNum);
+      
+      const nextState = pageStatesRef.current[newPageNum];
+      if (nextState) {
+        setRects(nextState.rects);
+        setGuides(nextState.guides);
+        setTexts(nextState.texts);
+        setHistory(nextState.history);
+        setHistoryIndex(nextState.historyIndex);
+      } else {
+        setRects([]);
+        setGuides([]);
+        setTexts([]);
+        setHistory([{ rects: [], guides: [], texts: [] }]);
+        setHistoryIndex(0);
+      }
+
+      setActiveTextId(null);
+      setPendingTransitionReset(true);
+    }, 800);
+  };
+
+  useEffect(() => {
+    if (pendingTransitionReset && !isPdfRendering) {
+      setNoAnim(true);
+      setTransitionState('idle');
+      setSnapshotImg(null);
+      setPendingTransitionReset(false);
+      
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          setNoAnim(false);
+        });
+      });
+    }
+  }, [pendingTransitionReset, isPdfRendering]);
+
+  useEffect(() => {
+    drawCanvas();
+    // eslint-disable-next-line
+  }, [imageObj, rects, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
+
+  const drawCanvas = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || !imageObj) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    canvas.width = imageObj.width;
+    canvas.height = imageObj.height;
+
+    ctx.drawImage(imageObj, 0, 0);
+
+    if (mode === 'guide' || guides.length > 0) {
+      ctx.lineWidth = 2 / scale;
+      guides.forEach(g => {
+        ctx.strokeStyle = (hoverGuideId === g.id || draggingGuideId === g.id) ? '#D4FF00' : '#E5E5E5';
+        ctx.beginPath();
+        if (g.type === 'h') {
+          ctx.moveTo(0, g.pos);
+          ctx.lineTo(canvas.width, g.pos);
+        } else {
+          ctx.moveTo(g.pos, 0);
+          ctx.lineTo(g.pos, canvas.height);
+        }
+        ctx.stroke();
+      });
+    }
+
+    ctx.setLineDash([]);
+    rects.forEach((r, i) => {
+      const isSelected = selectedItem?.type === 'rect' && selectedItem.id === r.id;
+      
+      if (isSelected) {
+        ctx.shadowColor = '#00a0ff';
+        ctx.shadowBlur = 20 / scale;
+        ctx.strokeStyle = '#00a0ff';
+      } else {
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = '#D4FF00';
+      }
+
+      ctx.lineWidth = isSelected ? 6 / scale : 4 / scale;
+      ctx.fillStyle = isSelected ? 'rgba(0, 160, 255, 0.2)' : 'rgba(212, 255, 0, 0.3)';
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeRect(r.x, r.y, r.w, r.h);
+
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = isSelected ? '#00a0ff' : '#D4FF00';
+      const name = r.name || `Section ${i + 1}`;
+      ctx.font = `bold ${16 / scale}px Inter, sans-serif`;
+      ctx.textBaseline = 'top';
+      const textWidth = ctx.measureText(name).width;
+      ctx.fillRect(r.x, r.y - (24 / scale), textWidth + (16 / scale), 24 / scale);
+      ctx.fillStyle = isSelected ? '#fff' : '#000';
+      ctx.fillText(name, r.x + (8 / scale), r.y - (20 / scale));
+
+      if (mode === 'rect' || isSelected) {
+        const handleSize = 10 / scale;
+        ctx.fillStyle = isSelected ? '#00a0ff' : '#D4FF00';
+        const drawHandle = (x: number, y: number) => {
+          ctx.fillRect(x - handleSize / 2, y - handleSize / 2, handleSize, handleSize);
+        };
+        drawHandle(r.x, r.y);
+        drawHandle(r.x + r.w / 2, r.y);
+        drawHandle(r.x + r.w, r.y);
+        drawHandle(r.x + r.w, r.y + r.h / 2);
+        drawHandle(r.x + r.w, r.y + r.h);
+        drawHandle(r.x + r.w / 2, r.y + r.h);
+        drawHandle(r.x, r.y + r.h);
+        drawHandle(r.x, r.y + r.h / 2);
+      }
+    });
+
+    ctx.shadowBlur = 0;
+    texts.forEach(t => {
+      if (t.id !== activeTextId) {
+        const isSelected = selectedItem?.type === 'text' && selectedItem.id === t.id;
+        if (isSelected) {
+          ctx.shadowColor = '#00a0ff';
+          ctx.shadowBlur = 15 / scale;
+        } else {
+          ctx.shadowBlur = 0;
+        }
+
+        const fontSize = t.fontSize || 24;
+        const fontFam = t.fontFamily || 'Inter';
+        ctx.font = `bold ${fontSize / scale}px ${fontFam}, sans-serif`;
+        ctx.textBaseline = 'top';
+        const textWidth = ctx.measureText(t.text).width;
+        
+        ctx.fillStyle = t.bgColor || '#D4FF00';
+        const padX = (fontSize / 2) / scale;
+        const padY = (fontSize / 3) / scale;
+        
+        ctx.beginPath();
+        ctx.roundRect(t.x - padX, t.y - padY, textWidth + padX * 2, (fontSize * 1.3 / scale) + padY * 2, 8 / scale);
+        
+        if (isSelected) {
+          ctx.strokeStyle = '#00a0ff';
+          ctx.lineWidth = 4 / scale;
+          ctx.stroke();
+        }
+        
+        ctx.fill();
+        ctx.fillStyle = t.textColor || '#000000';
+        ctx.fillText(t.text, t.x, t.y);
+      }
+    });
+    ctx.shadowBlur = 0;
+
+    if (isAltDown && selectedItem?.type === 'rect') {
+      const r = rects.find(rect => rect.id === selectedItem.id);
+      if (r) {
+        const cx = r.x + r.w / 2;
+        const cy = r.y + r.h / 2;
+        ctx.strokeStyle = '#00a0ff';
+        ctx.setLineDash([5 / scale, 5 / scale]);
+        ctx.lineWidth = 1 / scale;
+        ctx.beginPath();
+        ctx.moveTo(cx, 0);
+        ctx.lineTo(cx, canvas.height);
+        ctx.moveTo(0, cy);
+        ctx.lineTo(canvas.width, cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#00a0ff';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4 / scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    if (isDrawing && mode === 'rect') {
+      const x = Math.min(startPos.x, currentMousePos.x);
+      const y = Math.min(startPos.y, currentMousePos.y);
+      const w = Math.abs(currentMousePos.x - startPos.x);
+      const h = Math.abs(currentMousePos.y - startPos.y);
+      
+      ctx.strokeStyle = '#FF0055'; 
+      ctx.lineWidth = 4 / scale;
+      ctx.fillStyle = 'rgba(255, 0, 85, 0.2)'; 
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+    }
+  };
+
+  const getMousePos = (e: React.PointerEvent | React.MouseEvent) => {
+    const container = containerRef.current;
+    if (!container) return { x: 0, y: 0 };
+    const rect = container.getBoundingClientRect();
+    const rawX = e.clientX - rect.left;
+    const rawY = e.clientY - rect.top;
+    return {
+      x: (rawX - panOffset.x) / scale,
+      y: (rawY - panOffset.y) / scale
+    };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!imageObj || transitionState !== 'idle') return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const pos = getMousePos(e);
+    const touchHit = e.pointerType === 'touch';
+    
+    if (isSpaceDown || mode === 'pan' || e.button === 1) {
+      setIsPanning(true);
+      setStartPos({ x: e.clientX, y: e.clientY });
+      return;
+    }
+
+    if (mode === 'select') {
+      const clickedText = texts.find(t => {
+        const fontSize = t.fontSize || 24;
+        const pad = (fontSize / 2) / scale;
+        return pos.x >= t.x - pad && pos.x <= t.x + 200/scale && pos.y >= t.y - pad && pos.y <= t.y + (fontSize*2)/scale;
+      });
+      if (clickedText) {
+        setSelectedItem({ id: clickedText.id, type: 'text' });
+        setDragState({ textId: clickedText.id, handle: 'text-move', startPos: pos, startText: { ...clickedText } });
+        return;
+      }
+      const hoveredGuide = findHoveredGuide(pos, touchHit);
+      if (hoveredGuide) {
+        setDraggingGuideId(hoveredGuide.id);
+        return;
+      }
+      const rect = rects.find(r => pos.x >= r.x && pos.x <= r.x + r.w && pos.y >= r.y && pos.y <= r.y + r.h);
+      if (rect) {
+        let activeRect = rect;
+        if (e.altKey) {
+          const newId = Date.now().toString();
+          activeRect = { ...rect, id: newId };
+          pushHistory([...rects, activeRect], guides, texts);
+        }
+        
+        setSelectedItem({ id: activeRect.id, type: 'rect' });
+        setDragState({
+          rectId: activeRect.id,
+          handle: 'move',
+          startPos: pos,
+          startRect: { ...activeRect }
+        });
+        return;
+      }
+      setSelectedItem(null);
+      setActiveTextId(null);
+      setRenamingRectId(null);
+      return;
+    }
+
+    if (mode === 'text') {
+      const clickedText = texts.find(t => 
+        pos.x >= t.x - 20/scale && pos.x <= t.x + 100/scale && pos.y >= t.y - 20/scale && pos.y <= t.y + 40/scale
+      );
+      if (clickedText) {
+        setDragState({ textId: clickedText.id, handle: 'text-move', startPos: pos, startText: { ...clickedText } });
+        setActiveTextId(clickedText.id);
+        setSelectedItem({ id: clickedText.id, type: 'text' });
+      } else {
+        const newId = Date.now().toString();
+        const newText: TextNode = { id: newId, x: pos.x, y: pos.y, text: '', bgColor: '#D4FF00', textColor: '#000000', fontSize: 24 };
+        pushHistory(rects, guides, [...texts, newText]);
+        setActiveTextId(newId);
+        setSelectedItem({ id: newId, type: 'text' });
+      }
+      return;
+    }
+
+    if (mode === 'rect') {
+      const hovered = getHandleAtPos(pos, touchHit);
+      if (hovered) {
+        const rect = rects.find(r => r.id === hovered.rectId);
+        if (rect) {
+          let activeRect = rect;
+          if (hovered.handle === 'move' && e.altKey) {
+            const newId = Date.now().toString();
+            activeRect = { ...rect, id: newId };
+            pushHistory([...rects, activeRect], guides, texts);
+          }
+          
+          setSelectedItem({ id: activeRect.id, type: 'rect' });
+          setDragState({
+            rectId: activeRect.id,
+            handle: hovered.handle,
+            startPos: pos,
+            startRect: { ...activeRect }
+          });
+          return;
+        }
+      }
+      setSelectedItem(null);
+      setActiveTextId(null);
+      setRenamingRectId(null);
+      setIsDrawing(true);
+      setStartPos(pos);
+      setCurrentMousePos(pos);
+    } else if (mode === 'guide') {
+      const hovered = findHoveredGuide(pos, touchHit);
+      if (hovered) {
+        setDraggingGuideId(hovered.id);
+      } else {
+        const type: 'h' | 'v' = e.shiftKey ? 'h' : 'v';
+        const newGuides = [...guides, { id: Date.now().toString(), type, pos: type === 'h' ? pos.y : pos.x }];
+        pushHistory(rects, newGuides, texts);
+      }
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!imageObj || transitionState !== 'idle') return;
+    const touchHit = e.pointerType === 'touch';
+
+    if (isPanning) {
+      const dx = e.clientX - startPos.x;
+      const dy = e.clientY - startPos.y;
+      setPanOffset({ x: panOffset.x + dx, y: panOffset.y + dy });
+      setStartPos({ x: e.clientX, y: e.clientY });
+      return;
+    }
+
+    const pos = getMousePos(e);
+    setCurrentMousePos(pos);
+
+    if (mode === 'rect' || mode === 'select') {
+      if (dragState && dragState.rectId) {
+        const dx = pos.x - dragState.startPos.x;
+        const dy = pos.y - dragState.startPos.y;
+        
+        setRects(rects.map(r => {
+          if (r.id === dragState.rectId) {
+            let { x, y, w, h } = dragState.startRect!;
+            if (dragState.handle === 'move') { x += dx; y += dy; }
+            else {
+              if (dragState.handle.includes('l')) { const newX = Math.min(x + w - 10, x + dx); w = x + w - newX; x = newX; }
+              if (dragState.handle.includes('r')) w = Math.max(10, w + dx);
+              if (dragState.handle.includes('t')) { const newY = Math.min(y + h - 10, y + dy); h = y + h - newY; y = newY; }
+              if (dragState.handle.includes('b')) h = Math.max(10, h + dy);
+            }
+            return { ...r, x, y, w, h };
+          }
+          return r;
+        }));
+      } else if (!isDrawing && mode === 'rect') {
+        const hovered = getHandleAtPos(pos, touchHit);
+        if (hovered?.rectId !== hoverState?.rectId || hovered?.handle !== hoverState?.handle) {
+          setHoverState(hovered);
+        }
+      }
+    } 
+    
+    if ((mode === 'text' || mode === 'select') && dragState && dragState.textId) {
+       const dx = pos.x - dragState.startPos.x;
+       const dy = pos.y - dragState.startPos.y;
+       setTexts(texts.map(t => {
+         if (t.id === dragState.textId) {
+           return { ...t, x: dragState.startText!.x + dx, y: dragState.startText!.y + dy };
+         }
+         return t;
+       }));
+    }
+    
+    if (mode === 'guide' || mode === 'select') {
+      if (draggingGuideId) {
+        setGuides(guides.map(g => g.id === draggingGuideId ? { ...g, pos: g.type === 'h' ? pos.y : pos.x } : g));
+      } else {
+        const hovered = findHoveredGuide(pos, touchHit);
+        setHoverGuideId(hovered ? hovered.id : null);
+      }
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (isPanning) {
+      setIsPanning(false);
+      return;
+    }
+    if (isDrawing && mode === 'rect') {
+      setIsDrawing(false);
+      const x = Math.min(startPos.x, currentMousePos.x);
+      const y = Math.min(startPos.y, currentMousePos.y);
+      const w = Math.abs(currentMousePos.x - startPos.x);
+      const h = Math.abs(currentMousePos.y - startPos.y);
+      if (w > 10 && h > 10) {
+        const newId = Date.now().toString();
+        pushHistory([...rects, { id: newId, x, y, w, h }], guides, texts);
+        setSelectedItem({ id: newId, type: 'rect' });
+      }
+    } else if (dragState) {
+      setDragState(null);
+      pushHistory(rects, guides, texts);
+    } else if (draggingGuideId && mode === 'guide') {
+      setDraggingGuideId(null);
+      pushHistory(rects, guides, texts);
+    }
+  };
+
+  const handleDoubleClick = (e: React.MouseEvent) => {
+    if (mode === 'rect' || mode === 'select') {
+      const pos = getMousePos(e);
+      const rect = rects.find(r => pos.x >= r.x && pos.x <= r.x + r.w && pos.y >= r.y && pos.y <= r.y + r.h);
+      if (rect) {
+        setRenamingRectId(rect.id);
+        setSelectedItem({ id: rect.id, type: 'rect' });
+      }
+    }
+  };
+
+  const getHandleAtPos = (pos: { x: number, y: number }, isTouch = false): HoverState | null => {
+    const handleSize = (isTouch ? 22 : 10) / scale;
+    const threshold = handleSize;
+    for (let i = rects.length - 1; i >= 0; i--) {
+      const r = rects[i];
+      const handles = [
+        { handle: 'tl', x: r.x, y: r.y }, { handle: 't', x: r.x + r.w / 2, y: r.y }, { handle: 'tr', x: r.x + r.w, y: r.y },
+        { handle: 'r', x: r.x + r.w, y: r.y + r.h / 2 }, { handle: 'br', x: r.x + r.w, y: r.y + r.h }, { handle: 'b', x: r.x + r.w / 2, y: r.y + r.h },
+        { handle: 'bl', x: r.x, y: r.y + r.h }, { handle: 'l', x: r.x, y: r.y + r.h / 2 },
+      ];
+      for (let h of handles) {
+        if (Math.abs(pos.x - h.x) <= threshold && Math.abs(pos.y - h.y) <= threshold) return { rectId: r.id, handle: h.handle as HandleType };
+      }
+      if (pos.x >= r.x && pos.x <= r.x + r.w && pos.y >= r.y && pos.y <= r.y + r.h) return { rectId: r.id, handle: 'move' };
+    }
+    return null;
+  };
+
+  const findHoveredGuide = (pos: { x: number, y: number }, isTouch = false) => {
+    const threshold = (isTouch ? 22 : 10) / scale;
+    for (let g of guides) {
+      if (g.type === 'v' && Math.abs(g.pos - pos.x) < threshold) return g;
+      if (g.type === 'h' && Math.abs(g.pos - pos.y) < threshold) return g;
+    }
+    return null;
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (file) {
+      setRects([]);
+      setGuides([]);
+      setTexts([]);
+      setSelectedItem(null);
+      setHistory([{ rects: [], guides: [], texts: [] }]);
+      setHistoryIndex(0);
+      setActiveTextId(null);
+      setScale(1);
+      setPanOffset({x:0, y:0});
+      setPageCache({});
+      
+      if (file.type === 'application/pdf') {
+        setIsPdf(true);
+        setImageSrc(null);
+        try {
+          const arrayBuffer = await file.arrayBuffer();
+          const doc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+          setPdfDoc(doc);
+          setPdfPageNum(1);
+          setCachedPdfPageNum(-1);
+          
+          if (onFileLoaded) {
+            onFileLoaded(file.name);
+          }
+        } catch (err) {
+          console.error("Error loading PDF", err);
+          alert("Error loading PDF");
+        }
+      } else if (file.type.startsWith('image/')) {
+        const url = URL.createObjectURL(file);
+        setImageSrc(url);
+        setIsPdf(false);
+        setPdfDoc(null);
+        
+        if (onFileLoaded) {
+          onFileLoaded(file.name);
+        }
+      }
+    }
+  };
+
+  const generateGrid = () => {
+    if (!imageObj) return;
+    const newGuides: Guide[] = [];
+    const colWidth = imageObj.width / gridCols;
+    for (let i = 1; i < gridCols; i++) newGuides.push({ id: `v-${i}-${Date.now()}`, type: 'v', pos: i * colWidth });
+    const rowHeight = imageObj.height / gridRows;
+    for (let i = 1; i < gridRows; i++) newGuides.push({ id: `h-${i}-${Date.now()}`, type: 'h', pos: i * rowHeight });
+    pushHistory(rects, newGuides, texts);
+  };
+
+  const saveSections = async () => {
+    if (!imageObj) return;
+    
+    const sections: Rect[] = [];
+    if (mode === 'rect' || mode === 'select') sections.push(...rects);
+    else {
+      const vGuides = [0, ...guides.filter(g => g.type === 'v').map(g => g.pos).sort((a,b)=>a-b), imageObj.width];
+      const hGuides = [0, ...guides.filter(g => g.type === 'h').map(g => g.pos).sort((a,b)=>a-b), imageObj.height];
+      for (let i = 0; i < hGuides.length - 1; i++) {
+        for (let j = 0; j < vGuides.length - 1; j++) {
+          sections.push({ id: `grid-${i}-${j}`, x: vGuides[j], y: hGuides[i], w: vGuides[j+1] - vGuides[j], h: hGuides[i+1] - hGuides[i] });
+        }
+      }
+    }
+    if (sections.length === 0) { alert('No sections to save!'); return; }
+
+    try {
+      const hasDirectoryPicker = 'showDirectoryPicker' in window;
+      // @ts-ignore
+      const dirHandle = hasDirectoryPicker ? await window.showDirectoryPicker({ mode: 'readwrite' }) : null;
+
+      const saveBlob = async (blob: Blob, fileName: string) => {
+        if (dirHandle) {
+          const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+          const writable = await fileHandle.createWritable();
+          await writable.write(blob);
+          await writable.close();
+        } else {
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          await new Promise(r => setTimeout(r, 120));
+        }
+      };
+      
+      let sourceImage = imageObj;
+      let exportMultiplier = 1;
+      
+      if (exportMode === 'max' && isPdf && pdfDoc) {
+        // True High-Res export rendering at scale 5.0
+        const page = await pdfDoc.getPage(pdfPageNum);
+        const viewport = page.getViewport({ scale: 5.0 });
+        const tmpCanvas = document.createElement('canvas');
+        tmpCanvas.width = viewport.width;
+        tmpCanvas.height = viewport.height;
+        const ctx = tmpCanvas.getContext('2d');
+        if (ctx) {
+          await page.render({ canvasContext: ctx, viewport }).promise;
+          const img = new Image();
+          img.src = tmpCanvas.toDataURL('image/png');
+          await new Promise(r => img.onload = r);
+          sourceImage = img;
+          exportMultiplier = viewport.width / imageObj.width;
+        }
+      }
+
+      const hiddenCanvas = document.createElement('canvas');
+      const hCtx = hiddenCanvas.getContext('2d');
+      if (!hCtx) return;
+
+      let saved = 0;
+      for (let i = 0; i < sections.length; i++) {
+        const s = sections[i];
+        if (s.w <= 0 || s.h <= 0) continue;
+        
+        const sx = s.x * exportMultiplier;
+        const sy = s.y * exportMultiplier;
+        const sw = s.w * exportMultiplier;
+        const sh = s.h * exportMultiplier;
+
+        hiddenCanvas.width = sw;
+        hiddenCanvas.height = sh;
+        hCtx.clearRect(0, 0, sw, sh);
+        hCtx.drawImage(sourceImage, sx, sy, sw, sh, 0, 0, sw, sh);
+        
+        texts.forEach(t => {
+           if (t.x >= s.x && t.x <= s.x + s.w && t.y >= s.y && t.y <= s.y + s.h) {
+              const relX = (t.x - s.x) * exportMultiplier;
+              const relY = (t.y - s.y) * exportMultiplier;
+              
+              const fontSize = (t.fontSize || 24) * exportMultiplier;
+              const fontFam = t.fontFamily || 'Inter';
+              hCtx.font = `bold ${fontSize}px ${fontFam}, sans-serif`;
+              hCtx.textBaseline = 'top';
+              const textWidth = hCtx.measureText(t.text).width;
+              
+              hCtx.fillStyle = t.bgColor || '#D4FF00';
+              const padX = fontSize / 2;
+              const padY = fontSize / 3;
+              
+              hCtx.beginPath();
+              hCtx.roundRect(relX - padX, relY - padY, textWidth + padX * 2, (fontSize * 1.3) + padY * 2, 8 * exportMultiplier);
+              hCtx.fill();
+              hCtx.fillStyle = t.textColor || '#000000';
+              hCtx.fillText(t.text, relX, relY);
+           }
+        });
+        
+        if (exportFormat === 'png') {
+          const blob = await new Promise<Blob | null>(res => hiddenCanvas.toBlob(res, 'image/png'));
+          if (blob) {
+            const fileName = s.name ? `${s.name}.png` : `${i+1}.png`;
+            await saveBlob(blob, fileName);
+            saved++;
+          }
+        } else if (exportFormat === 'ico') {
+          const icoCanvas = document.createElement('canvas');
+          icoCanvas.width = icoSize;
+          icoCanvas.height = icoSize;
+          const iCtx = icoCanvas.getContext('2d');
+          if (iCtx) {
+            const sc = Math.min(icoSize / sw, icoSize / sh);
+            const w = sw * sc;
+            const h = sh * sc;
+            const x = (icoSize - w) / 2;
+            const y = (icoSize - h) / 2;
+            iCtx.drawImage(hiddenCanvas, 0, 0, sw, sh, x, y, w, h);
+            
+            const blob = await new Promise<Blob | null>(res => icoCanvas.toBlob(res, 'image/png'));
+            if (blob) {
+              const buffer = await blob.arrayBuffer();
+              const icoBuffer = new ArrayBuffer(22 + buffer.byteLength);
+              const view = new DataView(icoBuffer);
+              view.setUint16(0, 0, true);
+              view.setUint16(2, 1, true);
+              view.setUint16(4, 1, true);
+              const sizeByte = icoSize >= 256 ? 0 : icoSize;
+              view.setUint8(6, sizeByte);
+              view.setUint8(7, sizeByte);
+              view.setUint8(8, 0);
+              view.setUint8(9, 0);
+              view.setUint16(10, 1, true);
+              view.setUint16(12, 32, true);
+              view.setUint32(14, buffer.byteLength, true);
+              view.setUint32(18, 22, true);
+              const u8 = new Uint8Array(icoBuffer);
+              u8.set(new Uint8Array(buffer), 22);
+              
+              const finalBlob = new Blob([icoBuffer], { type: 'image/x-icon' });
+              const fileName = s.name ? `${s.name}.ico` : `${i+1}.ico`;
+              await saveBlob(finalBlob, fileName);
+              saved++;
+            }
+          }
+        }
+      }
+      alert(`Successfully saved ${saved} files!`);
+    } catch (err: any) {
+      if (err.name !== 'AbortError') alert('Error saving files: ' + err.message);
+    }
+  };
+
+  const getCursor = () => {
+    if (isSpaceDown || mode === 'pan') return isPanning ? 'grabbing' : 'grab';
+    if (mode === 'text') return dragState ? 'move' : 'text';
+    if (mode === 'select' || mode === 'rect') {
+      if (dragState && dragState.handle !== 'text-move') {
+        const h = dragState.handle;
+        if (h === 'move') return 'move';
+        if (h === 'tl' || h === 'br') return 'nwse-resize';
+        if (h === 'tr' || h === 'bl') return 'nesw-resize';
+        if (h === 't' || h === 'b') return 'ns-resize';
+        if (h === 'l' || h === 'r') return 'ew-resize';
+      }
+      if (hoverState && mode === 'rect') {
+        const h = hoverState.handle;
+        if (h === 'move') return 'move';
+        if (h === 'tl' || h === 'br') return 'nwse-resize';
+        if (h === 'tr' || h === 'bl') return 'nesw-resize';
+        if (h === 't' || h === 'b') return 'ns-resize';
+        if (h === 'l' || h === 'r') return 'ew-resize';
+      }
+      return mode === 'select' ? 'default' : 'crosshair';
+    }
+    if (draggingGuideId) return 'grabbing';
+    if (hoverGuideId) return 'grab';
+    return 'crosshair';
+  };
+  
+  const selectedTextNode = selectedItem?.type === 'text' ? texts.find(t => t.id === selectedItem.id) : null;
+  const selectedRectNode = selectedItem?.type === 'rect' ? rects.find(r => r.id === selectedItem.id) : null;
+
+  return (
+    <>
+      {isBooting && (
+        <div className={`boot-screen ${bootFade ? 'fade-out' : ''}`}>
+          <Crop size={64} color="#D4FF00" strokeWidth={1.5} />
+          <h1 style={{ fontSize: '2.5rem', fontWeight: 700, letterSpacing: '-0.05em' }}>Multi Cropper</h1>
+        </div>
+      )}
+      
+      <div className="app-container">
+        <header className="header" style={{ 
+          padding: '8px 24px', borderRadius: '24px', borderBottom: '1px solid rgba(255, 255, 255, 0.05)', background: 'rgba(255, 255, 255, 0.03)', backdropFilter: 'blur(20px)', zIndex: 1000, gap: '16px',
+          opacity: isActive ? 1 : 0,
+          pointerEvents: isActive ? 'auto' : 'none'
+        }}>
+          <div className="header-brand-row">
+            <h1 className="header-title">Multi Cropper</h1>
+            {tabsUI}
+          </div>
+          <motion.div layout className="header-actions">
+            <motion.button 
+              layout
+              transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+              className="btn btn-dark btn-icon-only" 
+              style={{ color: isFitToPage ? '#D4FF00' : '#fff' }}
+              onClick={() => {
+                setIsFitToPage(!isFitToPage);
+                if (!isFitToPage && imageObj) animateToFit(imageObj.width, imageObj.height);
+              }}
+              title="Auto Fit to Page"
+            >
+              <Maximize size={18} />
+            </motion.button>
+            <motion.button 
+              layout
+              transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+              className="btn btn-dark btn-icon-only" 
+              onClick={() => {
+                if (isAboutOpen) closeAbout(); 
+                else { setIsAboutOpen(true); setIsSidebarOpen(false); }
+              }} 
+              title="About & Shortcuts"
+            >
+              <Info size={18} />
+            </motion.button>
+            <motion.button 
+              layout
+              transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+              className="btn btn-dark btn-icon-only" 
+              onClick={undo} 
+              disabled={historyIndex <= 0} 
+              title="Undo"
+            >
+              <Undo2 size={18} />
+            </motion.button>
+            <motion.button 
+              layout
+              transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+              className="btn btn-dark btn-icon-only" 
+              onClick={redo} 
+              disabled={historyIndex >= history.length - 1} 
+              title="Redo"
+            >
+              <Redo2 size={18} />
+            </motion.button>
+            
+            <AnimatePresence mode="popLayout">
+              {(imageSrc || isPdf) && (
+                <motion.button 
+                  layout
+                  initial={{ opacity: 0, scale: 0.8 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.8 }}
+                  transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+                  className="btn btn-dark btn-icon-only" 
+                  style={{ padding: '0', width: '46px', height: '46px', display: 'flex', alignItems: 'center', justifyContent: 'center' }} 
+                  onClick={() => fileInputRef.current?.click()} 
+                  title="Change File"
+                >
+                  <RefreshCcw size={18} />
+                </motion.button>
+              )}
+              {isPdf && pdfDoc && (
+                <motion.div
+                  layout
+                  initial={{ opacity: 0, x: -20 }}
+                  animate={{ opacity: 1, x: 0 }}
+                  exit={{ opacity: 0, x: 20 }}
+                  transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+                  className="pdf-pager"
+                >
+                  <button 
+                    className="btn btn-dark" 
+                    onClick={() => triggerTransition('prev', pdfPageNum - 1)} 
+                    disabled={pdfPageNum <= 1 || transitionState !== 'idle'}
+                  >
+                    Prev
+                  </button>
+                  <span style={{ fontSize: '1rem', fontWeight: 600, color: '#fff' }}>Page {pdfPageNum} of {pdfDoc.numPages}</span>
+                  <button 
+                    className="btn btn-dark" 
+                    onClick={() => triggerTransition('next', pdfPageNum + 1)} 
+                    disabled={pdfPageNum >= pdfDoc.numPages || transitionState !== 'idle'}
+                  >
+                    Next
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
+            
+            <motion.button 
+              layout
+              transition={{ type: 'spring', bounce: 0.4, duration: 0.8 }}
+              className="btn btn-dark btn-icon-only" 
+              style={{ padding: '0', width: '46px', height: '46px', display: 'flex', alignItems: 'center', justifyContent: 'center' }} 
+              onClick={() => {
+                if (isSidebarOpen) setIsSidebarOpen(false);
+                else { setIsSidebarOpen(true); if (isAboutOpen) closeAbout(); }
+              }}
+            >
+              {isSidebarOpen ? <PanelRightClose size={20} /> : <PanelRight size={20} />}
+            </motion.button>
+          </motion.div>
+        </header>
+
+        <div className="workspace" style={{
+          opacity: isActive ? 1 : 0,
+          pointerEvents: isActive ? 'auto' : 'none',
+          transform: isActive ? 'scale(1) translateY(0)' : 'scale(0.98) translateY(10px)',
+          transition: 'opacity 0.4s cubic-bezier(0.2, 0.8, 0.2, 1), transform 0.4s cubic-bezier(0.2, 0.8, 0.2, 1)'
+        }}>
+          <main className="canvas-area" ref={containerRef}>
+            {!imageSrc && !isPdf ? (
+              <div className="upload-prompt">
+                <Crop className="upload-icon" size={64} style={{ marginBottom: '16px' }} />
+                <h2>Upload an image or PDF to start</h2>
+                <button className="btn btn-primary" onClick={() => fileInputRef.current?.click()}>Select File</button>
+              </div>
+            ) : (
+              <div style={{ perspective: '1200px', width: '100%', height: '100%', position: 'absolute', inset: 0, overflow: 'hidden' }}>
+                
+                {[-2, -1, 0, 1, 2].map((offset) => {
+                  const pNum = pdfPageNum + offset;
+                  const cClass = getCarouselClass(offset);
+                  const isCenter = offset === 0;
+
+                  if (isCenter) {
+                    return (
+                      <div key={`center-layer`} className={`page-container ${noAnim ? 'no-transition' : ''} ${cClass}`}>
+                        <div 
+                          className="canvas-container" 
+                          style={{ 
+                            position: 'absolute', left: 0, top: 0,
+                            transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${scale})`, 
+                            transformOrigin: '0 0',
+                            transition: isAnimatingFit ? 'transform 0.5s cubic-bezier(0.4, 0, 0.2, 1)' : 'none'
+                          }}
+                        >
+                          <canvas
+                            ref={canvasRef}
+                            onPointerDown={handlePointerDown}
+                            onPointerMove={handlePointerMove}
+                            onPointerUp={handlePointerUp}
+                            onPointerCancel={handlePointerUp}
+                            onDoubleClick={handleDoubleClick}
+                            style={{ 
+                              cursor: getCursor(),
+                              visibility: (transitionState !== 'idle' && snapshotImg) ? 'hidden' : 'visible'
+                            }}
+                          />
+                          {transitionState !== 'idle' && snapshotImg && (
+                            <img src={snapshotImg} alt="transition" style={{ display: 'block', position: 'absolute', top: 0, left: 0 }} />
+                          )}
+                          
+                          {/* Active Text Input overlay */}
+                          {transitionState === 'idle' && activeTextId && texts.find(t => t.id === activeTextId) && (
+                            (() => {
+                              const t = texts.find(t => t.id === activeTextId)!;
+                              const fontSize = t.fontSize || 24;
+                              return (
+                                <input
+                                  autoFocus
+                                  value={t.text}
+                                  onChange={(e) => setTexts(texts.map(x => x.id === t.id ? { ...x, text: e.target.value } : x))}
+                                  onBlur={() => pushHistory(rects, guides, texts)}
+                                  style={{
+                                    position: 'absolute',
+                                    left: `${t.x}px`,
+                                    top: `${t.y}px`,
+                                    background: t.bgColor || '#D4FF00',
+                                    color: t.textColor || '#000',
+                                    border: 'none',
+                                    outline: '2px solid #fff',
+                                    borderRadius: '8px',
+                                    padding: '8px 12px',
+                                    fontSize: `${fontSize}px`,
+                                    fontFamily: t.fontFamily || 'Inter',
+                                    fontWeight: 'bold',
+                                    pointerEvents: 'auto',
+                                    transform: `translate(-12px, -8px)`
+                                  }}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onMouseMove={(e) => e.stopPropagation()}
+                                />
+                              );
+                            })()
+                          )}
+
+                          {/* Active Rect Rename overlay */}
+                          {transitionState === 'idle' && renamingRectId && rects.find(r => r.id === renamingRectId) && (
+                            (() => {
+                              const r = rects.find(r => r.id === renamingRectId)!;
+                              return (
+                                <input
+                                  autoFocus
+                                  value={r.name || ''}
+                                  placeholder={`Section ${rects.indexOf(r) + 1}`}
+                                  onChange={(e) => setRects(rects.map(x => x.id === r.id ? { ...x, name: e.target.value } : x))}
+                                  onBlur={() => { setRenamingRectId(null); pushHistory(rects, guides, texts); }}
+                                  onKeyDown={(e) => { if(e.key === 'Enter') { setRenamingRectId(null); pushHistory(rects, guides, texts); } }}
+                                  style={{
+                                    position: 'absolute',
+                                    left: `${r.x}px`,
+                                    top: `${r.y - 32 / scale}px`,
+                                    background: '#121212',
+                                    color: '#fff',
+                                    border: '1px solid #D4FF00',
+                                    borderRadius: '4px',
+                                    padding: '4px 8px',
+                                    fontSize: `${16 / scale}px`,
+                                    pointerEvents: 'auto'
+                                  }}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                />
+                              );
+                            })()
+                          )}
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const imgSrc = pageCache[pNum];
+                  return (
+                    <div key={`layer-${offset}`} className={`page-container ${noAnim ? 'no-transition' : ''} ${cClass}`}>
+                      {imgSrc && (
+                        <div 
+                          className="canvas-container" 
+                          style={{ 
+                            position: 'absolute', left: 0, top: 0,
+                            transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${scale})`, 
+                            transformOrigin: '0 0',
+                            transition: isAnimatingFit ? 'transform 0.5s cubic-bezier(0.4, 0, 0.2, 1)' : 'none'
+                          }}
+                        >
+                          <img src={imgSrc} alt={`page`} style={{ display: 'block' }} />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+
+              </div>
+            )}
+            <input type="file" accept="image/*,application/pdf" ref={fileInputRef} onChange={handleFileChange} style={{ display: 'none' }} />
+          </main>
+
+          <div className={`toolbar-wrapper ${!isAboutOpen ? 'collapsed' : ''}`}>
+            <aside className="toolbar" style={{ padding: '24px' }}>
+              <div className="tool-section" style={{ border: 'none', boxShadow: 'none', background: 'transparent', padding: '0' }}>
+                <h3 style={{ marginBottom: '16px', color: '#fff', fontSize: '1.25rem' }}>About Multi Cropper</h3>
+                <p style={{ marginBottom: '24px', color: 'rgba(255, 255, 255, 0.7)', fontSize: '0.9rem' }}>A sleek, powerful tool for cropping grids and regions from high-resolution images and PDFs.</p>
+                
+                <h3 style={{ marginBottom: '12px', fontSize: '1rem', color: '#fff' }}>Keyboard Shortcuts</h3>
+                <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '8px', color: 'rgba(255, 255, 255, 0.7)', fontSize: '0.9rem' }}>
+                  <li><strong>V</strong> : Select Tool</li>
+                  <li><strong>R</strong> : Rectangle Tool</li>
+                  <li><strong>T</strong> : Text Tool</li>
+                  <li><strong>Space</strong> : Pan Tool</li>
+                  <li><strong>Ctrl + Z</strong> : Undo</li>
+                  <li><strong>Ctrl + Y / Ctrl+Shift+Z</strong> : Redo</li>
+                  <li><strong>Backspace / Delete</strong> : Delete Selected</li>
+                  <li><strong>Arrows</strong> : Prev/Next PDF Page</li>
+                </ul>
+
+                <div style={{ marginTop: '32px', textAlign: 'center', color: '#fff', fontWeight: 'bold', fontSize: '0.9rem' }}>
+                  made by YKD2741
+                </div>
+              </div>
+            </aside>
+            <button 
+              className="btn btn-dark toolbar-close-btn" 
+              onClick={() => setIsAboutOpen(false)}
+              title="Close About"
+            >
+              <X size={20} />
+            </button>
+          </div>
+
+          <div className={`toolbar-wrapper ${!isSidebarOpen ? 'collapsed' : ''}`}>
+            <aside className="toolbar" style={{ position: 'relative' }}>
+
+              <div className="tool-section">
+                <h3 style={{ display: 'flex', alignItems: 'center', gap: '8px' }}><MousePointer2 size={18} /> Tools</h3>
+                <div className="mode-toggles">
+                  <button className={`btn ${mode === 'select' ? 'active' : ''}`} onClick={() => setMode('select')} title="Select Tool (V)">
+                    <MousePointer2 size={20} />
+                  </button>
+                  <button className={`btn ${mode === 'rect' ? 'active' : ''}`} onClick={() => setMode('rect')} title="Rectangle (R)">
+                    <Square size={20} />
+                  </button>
+                  <button className={`btn ${mode === 'text' ? 'active' : ''}`} onClick={() => setMode('text')} title="Text Tool (T)">
+                    <Type size={20} />
+                  </button>
+                  <button className={`btn ${mode === 'guide' ? 'active' : ''}`} onClick={() => setMode('guide')} title="Guides">
+                    <Grid3X3 size={20} />
+                  </button>
+                  <button className={`btn ${mode === 'pan' ? 'active' : ''}`} onClick={() => setMode('pan')} title="Pan (Space)">
+                    <Hand size={20} />
+                  </button>
+                </div>
+              </div>
+              
+              {selectedItem && (
+                <div className="tool-section" style={{ background: 'rgba(0, 160, 255, 0.05)', borderColor: 'rgba(0, 160, 255, 0.2)' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <h3 style={{ color: '#00a0ff', margin: 0 }}>Properties</h3>
+                    <button 
+                      className="btn" 
+                      style={{ background: 'transparent', padding: '4px', color: 'var(--color-danger)' }}
+                      onClick={() => {
+                        if (selectedItem.type === 'rect') pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts);
+                        else pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id));
+                        setSelectedItem(null);
+                      }}
+                      title="Delete Item (Backspace)"
+                    >
+                      <Trash2 size={18} />
+                    </button>
+                  </div>
+                  
+                  {selectedTextNode && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                      <div className="grid-settings">
+                        <div className="grid-settings-col">
+                           <label>Bg Color</label>
+                           <input 
+                             type="color" 
+                             value={selectedTextNode.bgColor || '#D4FF00'} 
+                             onChange={(e) => {
+                               setTexts(texts.map(t => t.id === selectedTextNode.id ? { ...t, bgColor: e.target.value } : t));
+                             }} 
+                             style={{ padding: '0', height: '40px', borderRadius: '8px', cursor: 'pointer' }}
+                           />
+                        </div>
+                        <div className="grid-settings-col">
+                           <label>Text Color</label>
+                           <input 
+                             type="color" 
+                             value={selectedTextNode.textColor || '#000000'} 
+                             onChange={(e) => {
+                               setTexts(texts.map(t => t.id === selectedTextNode.id ? { ...t, textColor: e.target.value } : t));
+                             }} 
+                             style={{ padding: '0', height: '40px', borderRadius: '8px', cursor: 'pointer' }}
+                           />
+                        </div>
+                      </div>
+                      <div className="grid-settings">
+                        <div className="grid-settings-col">
+                           <label>Font Size</label>
+                           <input 
+                             type="number" 
+                             value={selectedTextNode.fontSize || 24} 
+                             onChange={(e) => {
+                               setTexts(texts.map(t => t.id === selectedTextNode.id ? { ...t, fontSize: parseInt(e.target.value) || 24 } : t));
+                             }} 
+                           />
+                        </div>
+                        <div className="grid-settings-col">
+                           <label>Font Family</label>
+                           <select 
+                             value={selectedTextNode.fontFamily || 'Inter'}
+                             onChange={(e) => {
+                               setTexts(texts.map(t => t.id === selectedTextNode.id ? { ...t, fontFamily: e.target.value } : t));
+                             }}
+                           >
+                             <option value="Inter">Inter</option>
+                             <option value="Roboto">Roboto</option>
+                             <option value="Outfit">Outfit</option>
+                             <option value="serif">Serif</option>
+                           </select>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  
+                  {selectedRectNode && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                       <div className="grid-settings-col">
+                           <label>Region Name</label>
+                           <input 
+                             type="text" 
+                             value={selectedRectNode.name || ''} 
+                             placeholder={`Section ${rects.findIndex(r => r.id === selectedRectNode.id) + 1}`}
+                             onChange={(e) => {
+                               setRects(rects.map(r => r.id === selectedRectNode.id ? { ...r, name: e.target.value } : r));
+                             }} 
+                           />
+                        </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="tool-section">
+                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '16px', borderBottom: '1px solid rgba(0,0,0,0.08)', marginBottom: '16px' }}>
+                    <h3 style={{ fontSize: '1rem' }}>Auto Grid</h3>
+                    <div className="grid-settings">
+                      <div className="grid-settings-col">
+                        <label>Rows</label>
+                        <input type="number" min="1" value={gridRows} onChange={e => setGridRows(Math.max(1, parseInt(e.target.value) || 1))} />
+                      </div>
+                      <div className="grid-settings-col">
+                        <label>Cols</label>
+                        <input type="number" min="1" value={gridCols} onChange={e => setGridCols(Math.max(1, parseInt(e.target.value) || 1))} />
+                      </div>
+                    </div>
+                    <button className="btn btn-primary" onClick={generateGrid} disabled={!imageSrc && !isPdf}>
+                      Generate Split Grid
+                    </button>
+                  </div>
+              </div>
+
+              <div className="tool-section">
+                <h3 style={{ fontSize: '1rem', marginBottom: '8px' }}>Export</h3>
+                <div style={{ marginBottom: '16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                  <label style={{ fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', color: 'rgba(255, 255, 255, 0.9)' }}>
+                    <input type="checkbox" checked={exportFormat === 'png'} onChange={e => { if(e.target.checked) setExportFormat('png') }} />
+                    Export as PNG
+                  </label>
+                  <label style={{ fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', color: 'rgba(255, 255, 255, 0.9)' }}>
+                    <input type="checkbox" checked={exportFormat === 'ico'} onChange={e => { if(e.target.checked) setExportFormat('ico') }} />
+                    Export as ICO
+                  </label>
+                  {exportFormat === 'ico' && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginLeft: '28px' }}>
+                      <select style={{ background: 'rgba(255,255,255,0.1)', color: '#fff', border: '1px solid rgba(255,255,255,0.05)', borderRadius: '8px', padding: '4px 8px', outline: 'none' }} value={icoSize} onChange={e => setIcoSize(Number(e.target.value))}>
+                        <option value={128}>128px</option>
+                        <option value={256}>256px</option>
+                        <option value={512}>512px</option>
+                      </select>
+                    </div>
+                  )}
+                  <label style={{ fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', color: 'rgba(255, 255, 255, 0.9)' }}>
+                    <input type="checkbox" checked={exportMode === 'max'} onChange={e => setExportMode(e.target.checked ? 'max' : 'standard')} />
+                    Maximum Resolution Export
+                  </label>
+                </div>
+                <button className="btn" onClick={() => { pushHistory([], [], []); setSelectedItem(null); }}>Clear All</button>
+                <button className="btn btn-primary" style={{ background: '#00a0ff', color: '#ffffff' }} onClick={saveSections} disabled={(!imageSrc && !isPdf) || (rects.length === 0)}>
+                  Save Sections
+                </button>
+              </div>
+
+              <div style={{ marginTop: 'auto', paddingTop: '32px', textAlign: 'center', opacity: 0.5, fontSize: '0.8rem', fontWeight: 600 }}>
+                made by YKD2741 with ❤️
+              </div>
+            </aside>
+            <button 
+              className="btn btn-dark toolbar-close-btn" 
+              onClick={() => setIsSidebarOpen(false)}
+              title="Close Control Center"
+            >
+              <X size={20} />
+            </button>
+          </div>
+        </div>
+      </div>
+    </>
+  );
+}
+
+export default function App() {
+  const [tabs, setTabs] = useState<TabData[]>([{ id: Date.now().toString(), name: 'New Document' }]);
+  const [activeTabId, setActiveTabId] = useState<string>(tabs[0].id);
+
+  const addTab = () => {
+    const newId = Date.now().toString();
+    setTabs([...tabs, { id: newId, name: 'New Document' }]);
+    setActiveTabId(newId);
+  };
+
+  const closeTab = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const newTabs = tabs.filter(t => t.id !== id);
+    if (newTabs.length === 0) {
+      const newId = Date.now().toString();
+      setTabs([{ id: newId, name: 'New Document' }]);
+      setActiveTabId(newId);
+    } else {
+      if (activeTabId === id) {
+        setActiveTabId(newTabs[newTabs.length - 1].id);
+      }
+      setTabs(newTabs);
+    }
+  };
+
+  const updateTabName = (id: string, name: string) => {
+    setTabs(prev => prev.map(t => t.id === id ? { ...t, name } : t));
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100dvh', width: '100%', overflow: 'hidden' }}>
+      <div className="tabs-content" style={{ flex: 1, position: 'relative' }}>
+        {tabs.map(tab => (
+          <div 
+            key={tab.id} 
+            style={{ 
+              position: 'absolute', 
+              inset: 0,
+              zIndex: tab.id === activeTabId ? 10 : 1,
+              pointerEvents: tab.id === activeTabId ? 'auto' : 'none'
+            }}
+          >
+            <Editor 
+              isActive={tab.id === activeTabId} 
+              onFileLoaded={(name) => updateTabName(tab.id, name)}
+              tabsUI={
+                <div 
+                  className="tabs-list" 
+                  style={{ flex: 1 }}
+                  onWheel={(e) => {
+                    if (e.deltaY !== 0) {
+                      e.currentTarget.scrollLeft += e.deltaY;
+                    }
+                  }}
+                >
+                  {tabs.map(t => (
+                    <div 
+                      key={t.id} 
+                      className={`tab ${t.id === activeTabId ? 'active' : ''}`}
+                      onClick={() => setActiveTabId(t.id)}
+                    >
+                      <div className="tab-name" title={t.name}>{t.name}</div>
+                      <div className="tab-close" onClick={(e) => closeTab(t.id, e)}>
+                        <X size={14} />
+                      </div>
+                    </div>
+                  ))}
+                  <button className="tab-add" onClick={addTab} title="New Tab">
+                    <Plus size={18} />
+                  </button>
+                </div>
+              }
+            />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
