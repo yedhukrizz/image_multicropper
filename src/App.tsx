@@ -1,7 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import './App.css';
 import * as pdfjsLib from 'pdfjs-dist';
-import { MousePointer2, Square, Lasso, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw, ZoomIn, ZoomOut, Download } from 'lucide-react';
+import { MousePointer2, Square, Lasso, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw, ZoomIn, ZoomOut, Download, Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
@@ -154,6 +154,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   
   const [gridRows, setGridRows] = useState<number>(2);
   const [gridCols, setGridCols] = useState<number>(2);
+  const [autoCapturePadding, setAutoCapturePadding] = useState<number>(2);
+  const [autoCaptureMinSize, setAutoCaptureMinSize] = useState<number>(8);
   const [exportFormat, setExportFormat] = useState<'png' | 'ico'>('png');
   const [exportMode, setExportMode] = useState<'standard' | 'max'>('standard');
   const [icoSize, setIcoSize] = useState<number>(256);
@@ -1114,7 +1116,104 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     for (let i = 1; i < gridCols; i++) newGuides.push({ id: `v-${i}-${Date.now()}`, type: 'v', pos: i * colWidth });
     const rowHeight = imageObj.height / gridRows;
     for (let i = 1; i < gridRows; i++) newGuides.push({ id: `h-${i}-${Date.now()}`, type: 'h', pos: i * rowHeight });
-    pushHistory(rects, newGuides, texts);
+    pushHistory(rects, newGuides, texts, lassos);
+  };
+
+  const autoCaptureElements = () => {
+    if (!imageObj) return;
+    const w = imageObj.width;
+    const h = imageObj.height;
+    const offscreen = document.createElement('canvas');
+    offscreen.width = w;
+    offscreen.height = h;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(imageObj, 0, 0);
+
+    const imgData = ctx.getImageData(0, 0, w, h).data;
+    const total = w * h;
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    const alphaThreshold = 10;
+    const minSize = Math.max(1, autoCaptureMinSize);
+    const pad = Math.max(0, autoCapturePadding);
+
+    const detected: Rect[] = [];
+    const baseTime = Date.now();
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        if (visited[idx] || imgData[idx * 4 + 3] <= alphaThreshold) continue;
+
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = idx;
+        visited[idx] = 1;
+
+        let minX = x, maxX = x, minY = y, maxY = y;
+
+        while (head < tail) {
+          const cur = queue[head++];
+          const cx = cur % w;
+          const cy = (cur - cx) / w;
+
+          if (cx < minX) minX = cx;
+          if (cx > maxX) maxX = cx;
+          if (cy < minY) minY = cy;
+          if (cy > maxY) maxY = cy;
+
+          // 8-connected neighbors
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = cx + dx;
+              if (nx < 0 || nx >= w) continue;
+              const nIdx = ny * w + nx;
+              if (!visited[nIdx] && imgData[nIdx * 4 + 3] > alphaThreshold) {
+                visited[nIdx] = 1;
+                queue[tail++] = nIdx;
+              }
+            }
+          }
+        }
+
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+        if (bw >= minSize && bh >= minSize) {
+          const rx = Math.max(0, minX - pad);
+          const ry = Math.max(0, minY - pad);
+          const rw = Math.min(w - rx, bw + pad * 2);
+          const rh = Math.min(h - ry, bh + pad * 2);
+          detected.push({
+            id: `auto-${baseTime}-${detected.length}`,
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+            name: `Element ${detected.length + 1}`
+          });
+        }
+      }
+    }
+
+    if (detected.length === 0) {
+      alert('No separated elements found. Make sure elements have transparent spacing around them.');
+      return;
+    }
+
+    // Sort top-to-bottom, left-to-right (with row tolerance)
+    detected.sort((a, b) => {
+      if (Math.abs(a.y - b.y) > 20) return a.y - b.y;
+      return a.x - b.x;
+    });
+    detected.forEach((r, idx) => { r.name = `Element ${idx + 1}`; });
+
+    pushHistory([...rects, ...detected], guides, texts, lassos);
+    setMode('select');
+    setSelectedItem({ id: detected[0].id, type: 'rect' });
   };
 
   const saveSections = async () => {
@@ -1810,7 +1909,23 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
               )}
 
               <div className="tool-section">
-                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '16px', borderBottom: '1px solid rgba(0,0,0,0.08)', marginBottom: '16px' }}>
+                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', marginBottom: '4px' }}>
+                    <h3 style={{ fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '8px' }}><Sparkles size={16} color="#D4FF00" /> Auto Capture</h3>
+                    <div className="grid-settings">
+                      <div className="grid-settings-col">
+                        <label>Padding (px)</label>
+                        <input type="number" min="0" value={autoCapturePadding} onChange={e => setAutoCapturePadding(Math.max(0, parseInt(e.target.value) || 0))} />
+                      </div>
+                      <div className="grid-settings-col">
+                        <label>Min Size (px)</label>
+                        <input type="number" min="1" value={autoCaptureMinSize} onChange={e => setAutoCaptureMinSize(Math.max(1, parseInt(e.target.value) || 1))} />
+                      </div>
+                    </div>
+                    <button className="btn btn-primary" onClick={autoCaptureElements} disabled={!imageObj}>
+                      Auto Capture Elements
+                    </button>
+                 </div>
+                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                     <h3 style={{ fontSize: '1rem' }}>Auto Grid</h3>
                     <div className="grid-settings">
                       <div className="grid-settings-col">
@@ -1892,6 +2007,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           </button>
           <button className={`btn ${mode === 'pan' ? 'active' : ''}`} onClick={() => setMode('pan')} title="Pan">
             <Hand size={18} />
+          </button>
+          <button className="btn" onClick={autoCaptureElements} disabled={!imageObj} title="Auto Capture Transparent Elements" style={{ color: '#D4FF00' }}>
+            <Sparkles size={18} />
           </button>
           {selectedItem && (
             <button
