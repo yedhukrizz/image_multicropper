@@ -118,8 +118,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const [currentLassoPoints, setCurrentLassoPoints] = useState<{ x: number; y: number }[]>([]);
   const [guideOrientation, setGuideOrientation] = useState<'v' | 'h'>('v');
   const [hasAutoCaptured, setHasAutoCaptured] = useState(false);
-  const [sliceLine, setSliceLine] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
-  const [sliceEffect, setSliceEffect] = useState<{ x1: number; y1: number; x2: number; y2: number; progress: number } | null>(null);
+  const [slicePoints, setSlicePoints] = useState<{ x: number; y: number }[]>([]);
+  const [isSlicing, setIsSlicing] = useState(false);
+  const [sliceEffect, setSliceEffect] = useState<{ points: { x: number; y: number }[]; progress: number } | null>(null);
 
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [exportStatus, setExportStatus] = useState<'idle' | 'exporting' | 'done' | 'error'>('idle');
@@ -477,7 +478,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   useEffect(() => {
     drawCanvas();
     // eslint-disable-next-line
-  }, [imageObj, rects, lassos, isDrawingLasso, currentLassoPoints, sliceLine, sliceEffect, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
+  }, [imageObj, rects, lassos, isDrawingLasso, currentLassoPoints, isSlicing, slicePoints, sliceEffect, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
 
   const drawCanvas = () => {
     const canvas = canvasRef.current;
@@ -682,33 +683,32 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.restore();
     }
 
-    // Draw active Slice laser blade
-    if (sliceLine) {
+    // Draw active freehand Slice lasso
+    if (isSlicing && slicePoints.length > 1) {
       ctx.save();
-      const grad = ctx.createLinearGradient(sliceLine.x1, sliceLine.y1, sliceLine.x2, sliceLine.y2);
-      grad.addColorStop(0, '#FF0055');
-      grad.addColorStop(0.5, '#D4FF00');
-      grad.addColorStop(1, '#00a0ff');
       ctx.shadowColor = '#D4FF00';
-      ctx.shadowBlur = 18 / scale;
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 4 / scale;
+      ctx.shadowBlur = 16 / scale;
+      ctx.strokeStyle = '#FF0055';
+      ctx.lineWidth = 3.5 / scale;
       ctx.setLineDash([10 / scale, 6 / scale]);
+      ctx.fillStyle = 'rgba(255, 0, 85, 0.14)';
       ctx.beginPath();
-      ctx.moveTo(sliceLine.x1, sliceLine.y1);
-      ctx.lineTo(sliceLine.x2, sliceLine.y2);
+      ctx.moveTo(slicePoints[0].x, slicePoints[0].y);
+      for (let p = 1; p < slicePoints.length; p++) {
+        ctx.lineTo(slicePoints[p].x, slicePoints[p].y);
+      }
+      ctx.fill();
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = '#D4FF00';
       ctx.beginPath();
-      ctx.arc(sliceLine.x1, sliceLine.y1, 6 / scale, 0, Math.PI * 2);
-      ctx.arc(sliceLine.x2, sliceLine.y2, 6 / scale, 0, Math.PI * 2);
+      ctx.arc(slicePoints[0].x, slicePoints[0].y, 6 / scale, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
 
-    // Draw animated Slice slash flash
-    if (sliceEffect) {
+    // Draw animated Slice lasso slash flash
+    if (sliceEffect && sliceEffect.points.length > 1) {
       const p = sliceEffect.progress;
       const alpha = Math.max(0, 1 - p);
       ctx.save();
@@ -716,20 +716,23 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.shadowColor = '#D4FF00';
       ctx.shadowBlur = (32 * (1 - p) + 8) / scale;
       ctx.strokeStyle = '#FFFFFF';
-      ctx.lineWidth = ((14 * (1 - p)) + 2) / scale;
+      ctx.lineWidth = ((12 * (1 - p)) + 2) / scale;
       ctx.beginPath();
-      ctx.moveTo(sliceEffect.x1, sliceEffect.y1);
-      ctx.lineTo(sliceEffect.x2, sliceEffect.y2);
+      ctx.moveTo(sliceEffect.points[0].x, sliceEffect.points[0].y);
+      for (let i = 1; i < sliceEffect.points.length; i++) {
+        ctx.lineTo(sliceEffect.points[i].x, sliceEffect.points[i].y);
+      }
+      ctx.closePath();
       ctx.stroke();
 
-      // Animated spark rings along the slice line
-      for (let s = 0.2; s <= 0.8; s += 0.3) {
-        const sx = sliceEffect.x1 + (sliceEffect.x2 - sliceEffect.x1) * s;
-        const sy = sliceEffect.y1 + (sliceEffect.y2 - sliceEffect.y1) * s;
+      // Animated spark rings along the slice lasso
+      const step = Math.max(1, Math.floor(sliceEffect.points.length / 4));
+      for (let i = 0; i < sliceEffect.points.length; i += step) {
+        const pt = sliceEffect.points[i];
         ctx.strokeStyle = '#D4FF00';
         ctx.lineWidth = 2 / scale;
         ctx.beginPath();
-        ctx.arc(sx, sy, (8 + p * 36) / scale, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, (8 + p * 34) / scale, 0, Math.PI * 2);
         ctx.stroke();
       }
       ctx.restore();
@@ -796,6 +799,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       pinchStartRef.current = { dist, scale, midX, midY, panX: panOffset.x, panY: panOffset.y };
       setIsDrawing(false);
       setIsDrawingLasso(false);
+      setIsSlicing(false);
+      setSlicePoints([]);
       setIsPanning(false);
       setDragState(null);
       return;
@@ -885,7 +890,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       setSelectedItem(null);
       setActiveTextId(null);
       setRenamingRectId(null);
-      setSliceLine({ x1: pos.x, y1: pos.y, x2: pos.x, y2: pos.y });
+      setIsSlicing(true);
+      setSlicePoints([pos]);
       return;
     }
 
@@ -988,8 +994,12 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     const pos = getMousePos(e);
     setCurrentMousePos(pos);
 
-    if (sliceLine && mode === 'slice') {
-      setSliceLine({ ...sliceLine, x2: pos.x, y2: pos.y });
+    if (isSlicing && mode === 'slice') {
+      const last = slicePoints[slicePoints.length - 1];
+      const minStep = 4 / scale;
+      if (!last || Math.hypot(pos.x - last.x, pos.y - last.y) >= minStep) {
+        setSlicePoints(prev => [...prev, pos]);
+      }
       return;
     }
     if (isDrawingLasso && mode === 'lasso') {
@@ -1072,11 +1082,15 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       setIsPanning(false);
       return;
     }
-    if (sliceLine && mode === 'slice') {
-      const { x1, y1, x2, y2 } = sliceLine;
-      setSliceLine(null);
-      if (Math.hypot(x2 - x1, y2 - y1) >= 12) {
-        performSlice(x1, y1, x2, y2);
+    if (isSlicing && mode === 'slice') {
+      setIsSlicing(false);
+      const pts = [...slicePoints];
+      setSlicePoints([]);
+      if (pts.length >= 3) {
+        const b = getLassoBounds(pts);
+        if (b.w > 8 && b.h > 8) {
+          performLassoSlice(pts);
+        }
       }
       return;
     }
@@ -1198,115 +1212,145 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     }
   };
 
-  const triggerSliceAnimation = (x1: number, y1: number, x2: number, y2: number) => {
+  const triggerSliceAnimation = (points: { x: number; y: number }[]) => {
     const start = performance.now();
-    const duration = 380;
+    const duration = 420;
     const step = (now: number) => {
       const progress = Math.min(1, (now - start) / duration);
-      setSliceEffect({ x1, y1, x2, y2, progress });
+      setSliceEffect({ points, progress });
       if (progress < 1) requestAnimationFrame(step);
       else setSliceEffect(null);
     };
     requestAnimationFrame(step);
   };
 
-  const clipPolygonHalfPlane = (
-    poly: { x: number; y: number }[],
-    x1: number, y1: number, x2: number, y2: number,
-    keepPositive: boolean
-  ): { x: number; y: number }[] => {
-    const side = (p: { x: number; y: number }) => {
-      const cross = (x2 - x1) * (p.y - y1) - (y2 - y1) * (p.x - x1);
-      return keepPositive ? cross >= 0 : cross <= 0;
-    };
-    const intersect = (a: { x: number; y: number }, b: { x: number; y: number }) => {
-      const A1 = y2 - y1, B1 = x1 - x2, C1 = A1 * x1 + B1 * y1;
-      const A2 = b.y - a.y, B2 = a.x - b.x, C2 = A2 * a.x + B2 * a.y;
-      const det = A1 * B2 - A2 * B1;
-      if (Math.abs(det) < 1e-6) return a;
-      return { x: (B2 * C1 - B1 * C2) / det, y: (A1 * C2 - A2 * C1) / det };
-    };
+  const splitMaskByLassoPoly = (
+    baseId: string,
+    baseName: string | undefined,
+    bx: number,
+    by: number,
+    mw: number,
+    mh: number,
+    srcMask: Uint8Array,
+    slicePoly: { x: number; y: number }[],
+    sliceBounds: { x: number; y: number; w: number; h: number }
+  ): [LassoRegion, LassoRegion] | null => {
+    // Quick bounding-box overlap check: only slice selections we actually drew over
+    if (
+      bx + mw < sliceBounds.x ||
+      bx > sliceBounds.x + sliceBounds.w ||
+      by + mh < sliceBounds.y ||
+      by > sliceBounds.y + sliceBounds.h
+    ) {
+      return null;
+    }
 
-    const output: { x: number; y: number }[] = [];
-    for (let i = 0; i < poly.length; i++) {
-      const cur = poly[i];
-      const prev = poly[(i + poly.length - 1) % poly.length];
-      const curIn = side(cur);
-      const prevIn = side(prev);
-      if (curIn) {
-        if (!prevIn) output.push(intersect(prev, cur));
-        output.push(cur);
-      } else if (prevIn) {
-        output.push(intersect(prev, cur));
+    const maskIn = new Uint8Array(mw * mh);
+    const maskOut = new Uint8Array(mw * mh);
+    let inMinX = mw, inMinY = mh, inMaxX = -1, inMaxY = -1, inCount = 0;
+    let outMinX = mw, outMinY = mh, outMaxX = -1, outMaxY = -1, outCount = 0;
+
+    for (let py = 0; py < mh; py++) {
+      const wy = by + py;
+      const rowInSliceY = wy >= sliceBounds.y && wy <= sliceBounds.y + sliceBounds.h;
+      for (let px = 0; px < mw; px++) {
+        const idx = py * mw + px;
+        if (srcMask[idx] === 0) continue;
+        const wx = bx + px;
+        const inside =
+          rowInSliceY &&
+          wx >= sliceBounds.x &&
+          wx <= sliceBounds.x + sliceBounds.w &&
+          isPointInPolygon({ x: wx, y: wy }, slicePoly);
+
+        if (inside) {
+          maskIn[idx] = 1;
+          inCount++;
+          if (px < inMinX) inMinX = px;
+          if (px > inMaxX) inMaxX = px;
+          if (py < inMinY) inMinY = py;
+          if (py > inMaxY) inMaxY = py;
+        } else {
+          maskOut[idx] = 1;
+          outCount++;
+          if (px < outMinX) outMinX = px;
+          if (px > outMaxX) outMaxX = px;
+          if (py < outMinY) outMinY = py;
+          if (py > outMaxY) outMaxY = py;
+        }
       }
     }
-    return output;
-  };
 
-  const splitPixelMaskLasso = (
-    l: LassoRegion,
-    x1: number, y1: number, x2: number, y2: number
-  ): [LassoRegion, LassoRegion] | null => {
-    if (!l.pixelMask) return null;
-    const b = getLassoBounds(l.points);
-    const mw = l.pixelMask.w;
-    const mh = l.pixelMask.h;
-    const src = l.pixelMask.mask;
+    // Must meaningfully split into two pieces (not 0% or 100%)
+    if (inCount < 16 || outCount < 16 || inMaxX < inMinX || outMaxX < outMinX) {
+      return null;
+    }
 
-    const buildHalf = (keepPositive: boolean, suffix: string): LassoRegion | null => {
-      const halfMask = new Uint8Array(mw * mh);
-      let minX = mw, minY = mh, maxX = -1, maxY = -1;
-      let count = 0;
-      for (let py = 0; py < mh; py++) {
-        const wy = b.y + py;
-        for (let px = 0; px < mw; px++) {
-          if (src[py * mw + px] === 0) continue;
-          const wx = b.x + px;
-          const cross = (x2 - x1) * (wy - y1) - (y2 - y1) * (wx - x1);
-          if (keepPositive ? cross > 0.5 : cross < -0.5) {
-            halfMask[py * mw + px] = 1;
-            count++;
-            if (px < minX) minX = px;
-            if (px > maxX) maxX = px;
-            if (py < minY) minY = py;
-            if (py > maxY) maxY = py;
-          }
-        }
-      }
-      if (count < 16 || maxX < minX || maxY < minY) return null;
+    const buildRegion = (
+      fullMask: Uint8Array,
+      minX: number, minY: number, maxX: number, maxY: number,
+      suffix: string
+    ): LassoRegion | null => {
       const rw = maxX - minX + 1;
       const rh = maxY - minY + 1;
-      const croppedMask = new Uint8Array(rw * rh);
+      const cropped = new Uint8Array(rw * rh);
       for (let py = 0; py < rh; py++) {
         for (let px = 0; px < rw; px++) {
-          croppedMask[py * rw + px] = halfMask[(minY + py) * mw + (minX + px)];
+          cropped[py * rw + px] = fullMask[(minY + py) * mw + (minX + px)];
         }
       }
-      const pts = traceContour(croppedMask, rw, rh, b.x + minX, b.y + minY);
+      const pts = traceContour(cropped, rw, rh, bx + minX, by + minY);
       if (pts.length < 3) return null;
       return {
-        id: `${l.id}-${suffix}-${Date.now()}`,
+        id: `${baseId}-${suffix}-${Date.now()}`,
         points: pts,
-        pixelMask: { w: rw, h: rh, mask: croppedMask },
-        name: l.name ? `${l.name} (${suffix})` : undefined
+        pixelMask: { w: rw, h: rh, mask: cropped },
+        name: baseName ? `${baseName} (${suffix})` : undefined
       };
     };
 
-    const left = buildHalf(true, 'A');
-    const right = buildHalf(false, 'B');
-    if (left && right) return [left, right];
+    const partA = buildRegion(maskIn, inMinX, inMinY, inMaxX, inMaxY, 'A');
+    const partB = buildRegion(maskOut, outMinX, outMinY, outMaxX, outMaxY, 'B');
+    if (partA && partB) return [partA, partB];
     return null;
   };
 
-  const performSlice = (x1: number, y1: number, x2: number, y2: number) => {
+  const rasterizePolygonMask = (poly: { x: number; y: number }[], bx: number, by: number, bw: number, bh: number) => {
+    const mw = Math.max(1, Math.ceil(bw));
+    const mh = Math.max(1, Math.ceil(bh));
+    const mask = new Uint8Array(mw * mh);
+    for (let py = 0; py < mh; py++) {
+      const wy = by + py;
+      for (let px = 0; px < mw; px++) {
+        if (isPointInPolygon({ x: bx + px, y: wy }, poly)) {
+          mask[py * mw + px] = 1;
+        }
+      }
+    }
+    return { mw, mh, mask };
+  };
+
+  const performLassoSlice = (slicePoly: { x: number; y: number }[]) => {
+    const sliceBounds = getLassoBounds(slicePoly);
     let changed = false;
     const nextLassos: LassoRegion[] = [];
     const nextRects: Rect[] = [];
 
     lassos.forEach((l) => {
       if (l.points.length < 3) { nextLassos.push(l); return; }
+      const b = getLassoBounds(l.points);
+      if (
+        b.x + b.w < sliceBounds.x ||
+        b.x > sliceBounds.x + sliceBounds.w ||
+        b.y + b.h < sliceBounds.y ||
+        b.y > sliceBounds.y + sliceBounds.h
+      ) {
+        nextLassos.push(l);
+        return;
+      }
+
       if (l.pixelMask) {
-        const res = splitPixelMaskLasso(l, x1, y1, x2, y2);
+        const res = splitMaskByLassoPoly(l.id, l.name, b.x, b.y, l.pixelMask.w, l.pixelMask.h, l.pixelMask.mask, slicePoly, sliceBounds);
         if (res) {
           nextLassos.push(res[0], res[1]);
           changed = true;
@@ -1314,15 +1358,10 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           nextLassos.push(l);
         }
       } else {
-        const p1 = clipPolygonHalfPlane(l.points, x1, y1, x2, y2, true);
-        const p2 = clipPolygonHalfPlane(l.points, x1, y1, x2, y2, false);
-        const b1 = p1.length >= 3 ? getLassoBounds(p1) : { w: 0, h: 0 };
-        const b2 = p2.length >= 3 ? getLassoBounds(p2) : { w: 0, h: 0 };
-        if (p1.length >= 3 && p2.length >= 3 && b1.w > 8 && b1.h > 8 && b2.w > 8 && b2.h > 8) {
-          nextLassos.push(
-            { id: `${l.id}-A-${Date.now()}`, points: p1, name: l.name ? `${l.name} (A)` : undefined },
-            { id: `${l.id}-B-${Date.now()}`, points: p2, name: l.name ? `${l.name} (B)` : undefined }
-          );
+        const { mw, mh, mask } = rasterizePolygonMask(l.points, b.x, b.y, b.w, b.h);
+        const res = splitMaskByLassoPoly(l.id, l.name, b.x, b.y, mw, mh, mask, slicePoly, sliceBounds);
+        if (res) {
+          nextLassos.push(res[0], res[1]);
           changed = true;
         } else {
           nextLassos.push(l);
@@ -1331,28 +1370,28 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     });
 
     rects.forEach((r) => {
-      const rectPoly = [
-        { x: r.x, y: r.y },
-        { x: r.x + r.w, y: r.y },
-        { x: r.x + r.w, y: r.y + r.h },
-        { x: r.x, y: r.y + r.h }
-      ];
-      const p1 = clipPolygonHalfPlane(rectPoly, x1, y1, x2, y2, true);
-      const p2 = clipPolygonHalfPlane(rectPoly, x1, y1, x2, y2, false);
-      const b1 = p1.length >= 3 ? getLassoBounds(p1) : { w: 0, h: 0 };
-      const b2 = p2.length >= 3 ? getLassoBounds(p2) : { w: 0, h: 0 };
-      if (p1.length >= 3 && p2.length >= 3 && b1.w > 8 && b1.h > 8 && b2.w > 8 && b2.h > 8) {
-        nextLassos.push(
-          { id: `${r.id}-A-${Date.now()}`, points: p1, name: r.name ? `${r.name} (A)` : undefined },
-          { id: `${r.id}-B-${Date.now()}`, points: p2, name: r.name ? `${r.name} (B)` : undefined }
-        );
+      if (
+        r.x + r.w < sliceBounds.x ||
+        r.x > sliceBounds.x + sliceBounds.w ||
+        r.y + r.h < sliceBounds.y ||
+        r.y > sliceBounds.y + sliceBounds.h
+      ) {
+        nextRects.push(r);
+        return;
+      }
+      const mw = Math.max(1, Math.ceil(r.w));
+      const mh = Math.max(1, Math.ceil(r.h));
+      const mask = new Uint8Array(mw * mh).fill(1);
+      const res = splitMaskByLassoPoly(r.id, r.name, r.x, r.y, mw, mh, mask, slicePoly, sliceBounds);
+      if (res) {
+        nextLassos.push(res[0], res[1]);
         changed = true;
       } else {
         nextRects.push(r);
       }
     });
 
-    triggerSliceAnimation(x1, y1, x2, y2);
+    triggerSliceAnimation(slicePoly);
     if (changed) {
       pushHistory(nextRects, guides, texts, nextLassos);
       setSelectedItem(null);
