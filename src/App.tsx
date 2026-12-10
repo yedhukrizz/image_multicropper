@@ -22,6 +22,11 @@ export interface LassoRegion {
   id: string;
   points: { x: number; y: number }[];
   name?: string;
+  pixelMask?: {
+    w: number;
+    h: number;
+    mask: Uint8Array;
+  };
 }
 
 export interface Guide {
@@ -154,8 +159,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   
   const [gridRows, setGridRows] = useState<number>(2);
   const [gridCols, setGridCols] = useState<number>(2);
-  const [autoCapturePadding, setAutoCapturePadding] = useState<number>(2);
-  const [autoCaptureMinSize, setAutoCaptureMinSize] = useState<number>(8);
+  const [autoCaptureMinSize, setAutoCaptureMinSize] = useState<number>(12);
+  const [autoCaptureAlpha, setAutoCaptureAlpha] = useState<number>(50);
+  const [autoCaptureSplitGap, setAutoCaptureSplitGap] = useState<number>(2);
   const [exportFormat, setExportFormat] = useState<'png' | 'ico'>('png');
   const [exportMode, setExportMode] = useState<'standard' | 'max'>('standard');
   const [icoSize, setIcoSize] = useState<number>(256);
@@ -1119,6 +1125,84 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     pushHistory(rects, newGuides, texts, lassos);
   };
 
+  const traceContour = (mask: Uint8Array, bw: number, bh: number, offsetX: number, offsetY: number): { x: number; y: number }[] => {
+    // Moore-Neighbor boundary tracing on binary mask (bw x bh)
+    let startX = -1;
+    let startY = -1;
+    for (let y = 0; y < bh && startX === -1; y++) {
+      for (let x = 0; x < bw; x++) {
+        if (mask[y * bw + x] > 0) {
+          startX = x;
+          startY = y;
+          break;
+        }
+      }
+    }
+    if (startX === -1) return [];
+
+    // 8-neighbors clockwise starting from West: W, NW, N, NE, E, SE, S, SW
+    const dirs = [
+      [-1, 0], [-1, -1], [0, -1], [1, -1],
+      [1, 0], [1, 1], [0, 1], [-1, 1]
+    ];
+    const rawPts: { x: number; y: number }[] = [{ x: startX, y: startY }];
+    let cx = startX;
+    let cy = startY;
+    let backDir = 0; // came from West
+    const maxSteps = bw * bh * 4 + 16;
+
+    for (let step = 0; step < maxSteps; step++) {
+      let found = false;
+      for (let i = 0; i < 8; i++) {
+        const d = (backDir + i) % 8;
+        const nx = cx + dirs[d][0];
+        const ny = cy + dirs[d][1];
+        if (nx >= 0 && nx < bw && ny >= 0 && ny < bh && mask[ny * bw + nx] > 0) {
+          if (nx === startX && ny === startY && rawPts.length > 2) {
+            found = true;
+            cx = nx;
+            cy = ny;
+            break;
+          }
+          rawPts.push({ x: nx, y: ny });
+          backDir = (d + 5) % 8;
+          cx = nx;
+          cy = ny;
+          found = true;
+          break;
+        }
+      }
+      if (!found || (cx === startX && cy === startY)) break;
+    }
+
+    // Subsample to keep polygon smooth and fast
+    if (rawPts.length <= 4) {
+      return [
+        { x: offsetX, y: offsetY },
+        { x: offsetX + bw, y: offsetY },
+        { x: offsetX + bw, y: offsetY + bh },
+        { x: offsetX, y: offsetY + bh }
+      ];
+    }
+    const simplified: { x: number; y: number }[] = [];
+    const minDist = Math.max(2, Math.min(6, Math.max(bw, bh) / 80));
+    let last = rawPts[0];
+    simplified.push({ x: offsetX + last.x, y: offsetY + last.y });
+    for (let i = 1; i < rawPts.length; i++) {
+      const pt = rawPts[i];
+      if (Math.hypot(pt.x - last.x, pt.y - last.y) >= minDist) {
+        simplified.push({ x: offsetX + pt.x, y: offsetY + pt.y });
+        last = pt;
+      }
+    }
+    return simplified.length >= 3 ? simplified : [
+      { x: offsetX, y: offsetY },
+      { x: offsetX + bw, y: offsetY },
+      { x: offsetX + bw, y: offsetY + bh },
+      { x: offsetX, y: offsetY + bh }
+    ];
+  };
+
   const autoCaptureElements = () => {
     if (!imageObj) return;
     const w = imageObj.width;
@@ -1132,38 +1216,55 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
 
     const imgData = ctx.getImageData(0, 0, w, h).data;
     const total = w * h;
-    const visited = new Uint8Array(total);
-    const queue = new Int32Array(total);
-    const alphaThreshold = 10;
+    const alphaThreshold = Math.min(250, Math.max(1, autoCaptureAlpha));
     const minSize = Math.max(1, autoCaptureMinSize);
-    const pad = Math.max(0, autoCapturePadding);
+    const splitGap = Math.max(0, autoCaptureSplitGap);
 
-    const detected: Rect[] = [];
-    const baseTime = Date.now();
+    const opaque = new Uint8Array(total);
+    for (let i = 0; i < total; i++) {
+      if (imgData[i * 4 + 3] > alphaThreshold) opaque[i] = 1;
+    }
 
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const idx = y * w + x;
-        if (visited[idx] || imgData[idx * 4 + 3] <= alphaThreshold) continue;
+    // 1. Compute Manhattan distance transform from transparent pixels to sever thin bridges
+    const dist = new Uint16Array(total);
+    const INF = 65535;
+    for (let i = 0; i < total; i++) dist[i] = opaque[i] ? INF : 0;
 
+    if (splitGap > 0) {
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          if (dist[i] === 0) continue;
+          if (x > 0 && dist[i - 1] + 1 < dist[i]) dist[i] = dist[i - 1] + 1;
+          if (y > 0 && dist[i - w] + 1 < dist[i]) dist[i] = dist[i - w] + 1;
+        }
+      }
+      for (let y = h - 1; y >= 0; y--) {
+        for (let x = w - 1; x >= 0; x--) {
+          const i = y * w + x;
+          if (dist[i] === 0) continue;
+          if (x + 1 < w && dist[i + 1] + 1 < dist[i]) dist[i] = dist[i + 1] + 1;
+          if (y + 1 < h && dist[i + w] + 1 < dist[i]) dist[i] = dist[i + w] + 1;
+        }
+      }
+    }
+
+    // 2. Label core islands (pixels with dist > splitGap)
+    const compId = new Int32Array(total);
+    const queue = new Int32Array(total);
+    let numComps = 0;
+
+    for (let i = 0; i < total; i++) {
+      if (opaque[i] && dist[i] > splitGap && compId[i] === 0) {
+        numComps++;
         let head = 0;
         let tail = 0;
-        queue[tail++] = idx;
-        visited[idx] = 1;
-
-        let minX = x, maxX = x, minY = y, maxY = y;
-
+        queue[tail++] = i;
+        compId[i] = numComps;
         while (head < tail) {
           const cur = queue[head++];
           const cx = cur % w;
           const cy = (cur - cx) / w;
-
-          if (cx < minX) minX = cx;
-          if (cx > maxX) maxX = cx;
-          if (cy < minY) minY = cy;
-          if (cy > maxY) maxY = cy;
-
-          // 8-connected neighbors
           for (let dy = -1; dy <= 1; dy++) {
             const ny = cy + dy;
             if (ny < 0 || ny >= h) continue;
@@ -1172,54 +1273,171 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
               const nx = cx + dx;
               if (nx < 0 || nx >= w) continue;
               const nIdx = ny * w + nx;
-              if (!visited[nIdx] && imgData[nIdx * 4 + 3] > alphaThreshold) {
-                visited[nIdx] = 1;
+              if (opaque[nIdx] && dist[nIdx] > splitGap && compId[nIdx] === 0) {
+                compId[nIdx] = numComps;
                 queue[tail++] = nIdx;
               }
             }
           }
         }
+      }
+    }
 
-        const bw = maxX - minX + 1;
-        const bh = maxY - minY + 1;
-        if (bw >= minSize && bh >= minSize) {
-          const rx = Math.max(0, minX - pad);
-          const ry = Math.max(0, minY - pad);
-          const rw = Math.min(w - rx, bw + pad * 2);
-          const rh = Math.min(h - ry, bh + pad * 2);
-          detected.push({
-            id: `auto-${baseTime}-${detected.length}`,
-            x: rx,
-            y: ry,
-            w: rw,
-            h: rh,
-            name: `Element ${detected.length + 1}`
-          });
+    // 3. Multi-source BFS: expand core labels back to all remaining opaque pixels
+    let qHead = 0;
+    let qTail = 0;
+    for (let i = 0; i < total; i++) {
+      if (compId[i] > 0) queue[qTail++] = i;
+    }
+    while (qHead < qTail) {
+      const cur = queue[qHead++];
+      const id = compId[cur];
+      const cx = cur % w;
+      const cy = (cur - cx) / w;
+      for (let dy = -1; dy <= 1; dy++) {
+        const ny = cy + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = cx + dx;
+          if (nx < 0 || nx >= w) continue;
+          const nIdx = ny * w + nx;
+          if (opaque[nIdx] && compId[nIdx] === 0) {
+            compId[nIdx] = id;
+            queue[qTail++] = nIdx;
+          }
         }
       }
     }
 
-    if (detected.length === 0) {
-      alert('No separated elements found. Make sure elements have transparent spacing around them.');
+    // 3b. Rescue small isolated elements that were thinner than splitGap (e.g. tiny snowflakes)
+    for (let i = 0; i < total; i++) {
+      if (opaque[i] && compId[i] === 0) {
+        numComps++;
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = i;
+        compId[i] = numComps;
+        while (head < tail) {
+          const cur = queue[head++];
+          const cx = cur % w;
+          const cy = (cur - cx) / w;
+          for (let dy = -1; dy <= 1; dy++) {
+            const ny = cy + dy;
+            if (ny < 0 || ny >= h) continue;
+            for (let dx = -1; dx <= 1; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const nx = cx + dx;
+              if (nx < 0 || nx >= w) continue;
+              const nIdx = ny * w + nx;
+              if (opaque[nIdx] && compId[nIdx] === 0) {
+                compId[nIdx] = numComps;
+                queue[tail++] = nIdx;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (numComps === 0) {
+      alert('No separated elements found. Try lowering Alpha Cutoff or ensuring transparent spacing.');
       return;
     }
 
-    // Sort top-to-bottom, left-to-right (with row tolerance)
-    detected.sort((a, b) => {
-      if (Math.abs(a.y - b.y) > 20) return a.y - b.y;
-      return a.x - b.x;
-    });
-    detected.forEach((r, idx) => { r.name = `Element ${idx + 1}`; });
+    // 4. Compute bounding boxes for each component
+    const minXs = new Int32Array(numComps + 1).fill(w);
+    const minYs = new Int32Array(numComps + 1).fill(h);
+    const maxXs = new Int32Array(numComps + 1).fill(-1);
+    const maxYs = new Int32Array(numComps + 1).fill(-1);
 
-    pushHistory([...rects, ...detected], guides, texts, lassos);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const id = compId[y * w + x];
+        if (id > 0) {
+          if (x < minXs[id]) minXs[id] = x;
+          if (x > maxXs[id]) maxXs[id] = x;
+          if (y < minYs[id]) minYs[id] = y;
+          if (y > maxYs[id]) maxYs[id] = y;
+        }
+      }
+    }
+
+    // 5. Build pixel-masked LassoRegions
+    const detected: (LassoRegion & { sortX: number; sortY: number })[] = [];
+    const baseTime = Date.now();
+
+    for (let id = 1; id <= numComps; id++) {
+      const bw = maxXs[id] - minXs[id] + 1;
+      const bh = maxYs[id] - minYs[id] + 1;
+      if (bw < minSize || bh < minSize) continue;
+
+      // Include 1px anti-aliased edge halo (alpha > 5) where not owned by another component
+      const rx = Math.max(0, minXs[id] - 1);
+      const ry = Math.max(0, minYs[id] - 1);
+      const rMaxX = Math.min(w - 1, maxXs[id] + 1);
+      const rMaxY = Math.min(h - 1, maxYs[id] + 1);
+      const rw = rMaxX - rx + 1;
+      const rh = rMaxY - ry + 1;
+
+      const mask = new Uint8Array(rw * rh);
+      for (let py = 0; py < rh; py++) {
+        const iy = ry + py;
+        for (let px = 0; px < rw; px++) {
+          const ix = rx + px;
+          const idx = iy * w + ix;
+          if (compId[idx] === id) {
+            mask[py * rw + px] = 1;
+          } else if (compId[idx] === 0 && imgData[idx * 4 + 3] > 5) {
+            // Check 4-neighbors for ownership
+            if (
+              (ix > 0 && compId[idx - 1] === id) ||
+              (ix + 1 < w && compId[idx + 1] === id) ||
+              (iy > 0 && compId[idx - w] === id) ||
+              (iy + 1 < h && compId[idx + w] === id)
+            ) {
+              mask[py * rw + px] = 1;
+            }
+          }
+        }
+      }
+
+      const points = traceContour(mask, rw, rh, rx, ry);
+      detected.push({
+        id: `auto-${baseTime}-${id}`,
+        points,
+        pixelMask: { w: rw, h: rh, mask },
+        sortX: rx,
+        sortY: ry
+      });
+    }
+
+    if (detected.length === 0) {
+      alert('No elements met the minimum size. Try lowering Min Size or Alpha Cutoff.');
+      return;
+    }
+
+    detected.sort((a, b) => {
+      if (Math.abs(a.sortY - b.sortY) > 24) return a.sortY - b.sortY;
+      return a.sortX - b.sortX;
+    });
+
+    const newLassos: LassoRegion[] = detected.map((d, idx) => ({
+      id: d.id,
+      points: d.points,
+      pixelMask: d.pixelMask,
+      name: `Element ${idx + 1}`
+    }));
+
+    pushHistory(rects, guides, texts, [...lassos, ...newLassos]);
     setMode('select');
-    setSelectedItem({ id: detected[0].id, type: 'rect' });
+    setSelectedItem({ id: newLassos[0].id, type: 'lasso' });
   };
 
   const saveSections = async () => {
     if (!imageObj) return;
     
-    const sections: (Rect & { lassoPoints?: { x: number; y: number }[] })[] = [];
+    const sections: (Rect & { lassoPoints?: { x: number; y: number }[]; pixelMask?: { w: number; h: number; mask: Uint8Array } })[] = [];
     if (mode === 'guide' && rects.length === 0 && lassos.length === 0) {
       const vGuides = [0, ...guides.filter(g => g.type === 'v').map(g => g.pos).sort((a,b)=>a-b), imageObj.width];
       const hGuides = [0, ...guides.filter(g => g.type === 'h').map(g => g.pos).sort((a,b)=>a-b), imageObj.height];
@@ -1248,7 +1466,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
             w: b.w,
             h: b.h,
             name: l.name || `Lasso ${idx + 1}`,
-            lassoPoints: l.points
+            lassoPoints: l.points,
+            pixelMask: l.pixelMask
           });
         }
       });
@@ -1317,18 +1536,39 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         hiddenCanvas.width = sw;
         hiddenCanvas.height = sh;
         hCtx.clearRect(0, 0, sw, sh);
-        hCtx.save();
-        if (s.lassoPoints && s.lassoPoints.length >= 3) {
-          hCtx.beginPath();
-          hCtx.moveTo((s.lassoPoints[0].x - s.x) * exportMultiplier, (s.lassoPoints[0].y - s.y) * exportMultiplier);
-          for (let p = 1; p < s.lassoPoints.length; p++) {
-            hCtx.lineTo((s.lassoPoints[p].x - s.x) * exportMultiplier, (s.lassoPoints[p].y - s.y) * exportMultiplier);
+        if (s.pixelMask) {
+          hCtx.drawImage(sourceImage, sx, sy, sw, sh, 0, 0, sw, sh);
+          const outImg = hCtx.getImageData(0, 0, Math.round(sw), Math.round(sh));
+          const outData = outImg.data;
+          const mw = s.pixelMask.w;
+          const mh = s.pixelMask.h;
+          const mask = s.pixelMask.mask;
+          const outW = outImg.width;
+          const outH = outImg.height;
+          for (let py = 0; py < outH; py++) {
+            const my = Math.min(mh - 1, Math.floor((py / outH) * mh));
+            for (let px = 0; px < outW; px++) {
+              const mx = Math.min(mw - 1, Math.floor((px / outW) * mw));
+              if (mask[my * mw + mx] === 0) {
+                outData[(py * outW + px) * 4 + 3] = 0;
+              }
+            }
           }
-          hCtx.closePath();
-          hCtx.clip();
+          hCtx.putImageData(outImg, 0, 0);
+        } else {
+          hCtx.save();
+          if (s.lassoPoints && s.lassoPoints.length >= 3) {
+            hCtx.beginPath();
+            hCtx.moveTo((s.lassoPoints[0].x - s.x) * exportMultiplier, (s.lassoPoints[0].y - s.y) * exportMultiplier);
+            for (let p = 1; p < s.lassoPoints.length; p++) {
+              hCtx.lineTo((s.lassoPoints[p].x - s.x) * exportMultiplier, (s.lassoPoints[p].y - s.y) * exportMultiplier);
+            }
+            hCtx.closePath();
+            hCtx.clip();
+          }
+          hCtx.drawImage(sourceImage, sx, sy, sw, sh, 0, 0, sw, sh);
+          hCtx.restore();
         }
-        hCtx.drawImage(sourceImage, sx, sy, sw, sh, 0, 0, sw, sh);
-        hCtx.restore();
         
         texts.forEach(t => {
            if (t.x >= s.x && t.x <= s.x + s.w && t.y >= s.y && t.y <= s.y + s.h) {
@@ -1910,12 +2150,18 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
 
               <div className="tool-section">
                  <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', marginBottom: '4px' }}>
-                    <h3 style={{ fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '8px' }}><Sparkles size={16} color="#D4FF00" /> Auto Capture</h3>
+                    <h3 style={{ fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '8px' }}><Sparkles size={16} color="#D4FF00" /> Auto Capture (Lasso)</h3>
                     <div className="grid-settings">
                       <div className="grid-settings-col">
-                        <label>Padding (px)</label>
-                        <input type="number" min="0" value={autoCapturePadding} onChange={e => setAutoCapturePadding(Math.max(0, parseInt(e.target.value) || 0))} />
+                        <label>Bridge Split (px)</label>
+                        <input type="number" min="0" max="20" value={autoCaptureSplitGap} onChange={e => setAutoCaptureSplitGap(Math.max(0, parseInt(e.target.value) || 0))} />
                       </div>
+                      <div className="grid-settings-col">
+                        <label>Alpha Cutoff</label>
+                        <input type="number" min="1" max="250" value={autoCaptureAlpha} onChange={e => setAutoCaptureAlpha(Math.min(250, Math.max(1, parseInt(e.target.value) || 50)))} />
+                      </div>
+                    </div>
+                    <div className="grid-settings">
                       <div className="grid-settings-col">
                         <label>Min Size (px)</label>
                         <input type="number" min="1" value={autoCaptureMinSize} onChange={e => setAutoCaptureMinSize(Math.max(1, parseInt(e.target.value) || 1))} />
