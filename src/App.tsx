@@ -1,12 +1,12 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import './App.css';
 import * as pdfjsLib from 'pdfjs-dist';
-import { MousePointer2, Square, Lasso, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw, ZoomIn, ZoomOut, Download, Sparkles } from 'lucide-react';
+import { MousePointer2, Square, Lasso, Scissors, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw, ZoomIn, ZoomOut, Download, Sparkles, Monitor, Smartphone, FolderOpen, CheckCircle2, ShieldCheck } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
-type Mode = 'select' | 'rect' | 'lasso' | 'guide' | 'text' | 'pan';
+type Mode = 'select' | 'rect' | 'lasso' | 'slice' | 'guide' | 'text' | 'pan';
 type HandleType = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'r' | 'b' | 'l' | 'move';
 
 export interface Rect {
@@ -117,6 +117,14 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const [isDrawingLasso, setIsDrawingLasso] = useState(false);
   const [currentLassoPoints, setCurrentLassoPoints] = useState<{ x: number; y: number }[]>([]);
   const [guideOrientation, setGuideOrientation] = useState<'v' | 'h'>('v');
+  const [hasAutoCaptured, setHasAutoCaptured] = useState(false);
+  const [sliceLine, setSliceLine] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  const [sliceEffect, setSliceEffect] = useState<{ x1: number; y1: number; x2: number; y2: number; progress: number } | null>(null);
+
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+  const [exportStatus, setExportStatus] = useState<'idle' | 'exporting' | 'done' | 'error'>('idle');
+  const [exportProgress, setExportProgress] = useState<{ current: number; total: number; fileName: string }>({ current: 0, total: 0, fileName: '' });
+  const [exportErrorMsg, setExportErrorMsg] = useState<string>('');
 
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStartRef = useRef<{ dist: number; scale: number; midX: number; midY: number; panX: number; panY: number } | null>(null);
@@ -211,6 +219,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       if (e.key.toLowerCase() === 'v') setMode('select');
       if (e.key.toLowerCase() === 'r') setMode('rect');
       if (e.key.toLowerCase() === 'l') setMode('lasso');
+      if (e.key.toLowerCase() === 'k') setMode('slice');
       if (e.key.toLowerCase() === 't') setMode('text');
       if (e.key === 'Alt') setIsAltDown(true);
       if (e.code === 'Space' && !isSpaceDown) {
@@ -468,7 +477,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   useEffect(() => {
     drawCanvas();
     // eslint-disable-next-line
-  }, [imageObj, rects, lassos, isDrawingLasso, currentLassoPoints, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
+  }, [imageObj, rects, lassos, isDrawingLasso, currentLassoPoints, sliceLine, sliceEffect, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
 
   const drawCanvas = () => {
     const canvas = canvasRef.current;
@@ -672,6 +681,59 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.fill();
       ctx.restore();
     }
+
+    // Draw active Slice laser blade
+    if (sliceLine) {
+      ctx.save();
+      const grad = ctx.createLinearGradient(sliceLine.x1, sliceLine.y1, sliceLine.x2, sliceLine.y2);
+      grad.addColorStop(0, '#FF0055');
+      grad.addColorStop(0.5, '#D4FF00');
+      grad.addColorStop(1, '#00a0ff');
+      ctx.shadowColor = '#D4FF00';
+      ctx.shadowBlur = 18 / scale;
+      ctx.strokeStyle = grad;
+      ctx.lineWidth = 4 / scale;
+      ctx.setLineDash([10 / scale, 6 / scale]);
+      ctx.beginPath();
+      ctx.moveTo(sliceLine.x1, sliceLine.y1);
+      ctx.lineTo(sliceLine.x2, sliceLine.y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#D4FF00';
+      ctx.beginPath();
+      ctx.arc(sliceLine.x1, sliceLine.y1, 6 / scale, 0, Math.PI * 2);
+      ctx.arc(sliceLine.x2, sliceLine.y2, 6 / scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Draw animated Slice slash flash
+    if (sliceEffect) {
+      const p = sliceEffect.progress;
+      const alpha = Math.max(0, 1 - p);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.shadowColor = '#D4FF00';
+      ctx.shadowBlur = (32 * (1 - p) + 8) / scale;
+      ctx.strokeStyle = '#FFFFFF';
+      ctx.lineWidth = ((14 * (1 - p)) + 2) / scale;
+      ctx.beginPath();
+      ctx.moveTo(sliceEffect.x1, sliceEffect.y1);
+      ctx.lineTo(sliceEffect.x2, sliceEffect.y2);
+      ctx.stroke();
+
+      // Animated spark rings along the slice line
+      for (let s = 0.2; s <= 0.8; s += 0.3) {
+        const sx = sliceEffect.x1 + (sliceEffect.x2 - sliceEffect.x1) * s;
+        const sy = sliceEffect.y1 + (sliceEffect.y2 - sliceEffect.y1) * s;
+        ctx.strokeStyle = '#D4FF00';
+        ctx.lineWidth = 2 / scale;
+        ctx.beginPath();
+        ctx.arc(sx, sy, (8 + p * 36) / scale, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
   };
 
   const isPointInPolygon = (pt: { x: number; y: number }, polygon: { x: number; y: number }[]) => {
@@ -819,6 +881,14 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       return;
     }
 
+    if (mode === 'slice') {
+      setSelectedItem(null);
+      setActiveTextId(null);
+      setRenamingRectId(null);
+      setSliceLine({ x1: pos.x, y1: pos.y, x2: pos.x, y2: pos.y });
+      return;
+    }
+
     if (mode === 'text') {
       const clickedText = texts.find(t => 
         pos.x >= t.x - 20/scale && pos.x <= t.x + 100/scale && pos.y >= t.y - 20/scale && pos.y <= t.y + 40/scale
@@ -918,6 +988,10 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     const pos = getMousePos(e);
     setCurrentMousePos(pos);
 
+    if (sliceLine && mode === 'slice') {
+      setSliceLine({ ...sliceLine, x2: pos.x, y2: pos.y });
+      return;
+    }
     if (isDrawingLasso && mode === 'lasso') {
       const last = currentLassoPoints[currentLassoPoints.length - 1];
       const minStep = 4 / scale;
@@ -998,6 +1072,14 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       setIsPanning(false);
       return;
     }
+    if (sliceLine && mode === 'slice') {
+      const { x1, y1, x2, y2 } = sliceLine;
+      setSliceLine(null);
+      if (Math.hypot(x2 - x1, y2 - y1) >= 12) {
+        performSlice(x1, y1, x2, y2);
+      }
+      return;
+    }
     if (isDrawingLasso && mode === 'lasso') {
       setIsDrawingLasso(false);
       if (currentLassoPoints.length >= 3) {
@@ -1075,6 +1157,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     if (file) {
       setRects([]);
       setLassos([]);
+      setHasAutoCaptured(false);
       setGuides([]);
       setTexts([]);
       setSelectedItem(null);
@@ -1112,6 +1195,167 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           onFileLoaded(file.name);
         }
       }
+    }
+  };
+
+  const triggerSliceAnimation = (x1: number, y1: number, x2: number, y2: number) => {
+    const start = performance.now();
+    const duration = 380;
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - start) / duration);
+      setSliceEffect({ x1, y1, x2, y2, progress });
+      if (progress < 1) requestAnimationFrame(step);
+      else setSliceEffect(null);
+    };
+    requestAnimationFrame(step);
+  };
+
+  const clipPolygonHalfPlane = (
+    poly: { x: number; y: number }[],
+    x1: number, y1: number, x2: number, y2: number,
+    keepPositive: boolean
+  ): { x: number; y: number }[] => {
+    const side = (p: { x: number; y: number }) => {
+      const cross = (x2 - x1) * (p.y - y1) - (y2 - y1) * (p.x - x1);
+      return keepPositive ? cross >= 0 : cross <= 0;
+    };
+    const intersect = (a: { x: number; y: number }, b: { x: number; y: number }) => {
+      const A1 = y2 - y1, B1 = x1 - x2, C1 = A1 * x1 + B1 * y1;
+      const A2 = b.y - a.y, B2 = a.x - b.x, C2 = A2 * a.x + B2 * a.y;
+      const det = A1 * B2 - A2 * B1;
+      if (Math.abs(det) < 1e-6) return a;
+      return { x: (B2 * C1 - B1 * C2) / det, y: (A1 * C2 - A2 * C1) / det };
+    };
+
+    const output: { x: number; y: number }[] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const cur = poly[i];
+      const prev = poly[(i + poly.length - 1) % poly.length];
+      const curIn = side(cur);
+      const prevIn = side(prev);
+      if (curIn) {
+        if (!prevIn) output.push(intersect(prev, cur));
+        output.push(cur);
+      } else if (prevIn) {
+        output.push(intersect(prev, cur));
+      }
+    }
+    return output;
+  };
+
+  const splitPixelMaskLasso = (
+    l: LassoRegion,
+    x1: number, y1: number, x2: number, y2: number
+  ): [LassoRegion, LassoRegion] | null => {
+    if (!l.pixelMask) return null;
+    const b = getLassoBounds(l.points);
+    const mw = l.pixelMask.w;
+    const mh = l.pixelMask.h;
+    const src = l.pixelMask.mask;
+
+    const buildHalf = (keepPositive: boolean, suffix: string): LassoRegion | null => {
+      const halfMask = new Uint8Array(mw * mh);
+      let minX = mw, minY = mh, maxX = -1, maxY = -1;
+      let count = 0;
+      for (let py = 0; py < mh; py++) {
+        const wy = b.y + py;
+        for (let px = 0; px < mw; px++) {
+          if (src[py * mw + px] === 0) continue;
+          const wx = b.x + px;
+          const cross = (x2 - x1) * (wy - y1) - (y2 - y1) * (wx - x1);
+          if (keepPositive ? cross > 0.5 : cross < -0.5) {
+            halfMask[py * mw + px] = 1;
+            count++;
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+          }
+        }
+      }
+      if (count < 16 || maxX < minX || maxY < minY) return null;
+      const rw = maxX - minX + 1;
+      const rh = maxY - minY + 1;
+      const croppedMask = new Uint8Array(rw * rh);
+      for (let py = 0; py < rh; py++) {
+        for (let px = 0; px < rw; px++) {
+          croppedMask[py * rw + px] = halfMask[(minY + py) * mw + (minX + px)];
+        }
+      }
+      const pts = traceContour(croppedMask, rw, rh, b.x + minX, b.y + minY);
+      if (pts.length < 3) return null;
+      return {
+        id: `${l.id}-${suffix}-${Date.now()}`,
+        points: pts,
+        pixelMask: { w: rw, h: rh, mask: croppedMask },
+        name: l.name ? `${l.name} (${suffix})` : undefined
+      };
+    };
+
+    const left = buildHalf(true, 'A');
+    const right = buildHalf(false, 'B');
+    if (left && right) return [left, right];
+    return null;
+  };
+
+  const performSlice = (x1: number, y1: number, x2: number, y2: number) => {
+    let changed = false;
+    const nextLassos: LassoRegion[] = [];
+    const nextRects: Rect[] = [];
+
+    lassos.forEach((l) => {
+      if (l.points.length < 3) { nextLassos.push(l); return; }
+      if (l.pixelMask) {
+        const res = splitPixelMaskLasso(l, x1, y1, x2, y2);
+        if (res) {
+          nextLassos.push(res[0], res[1]);
+          changed = true;
+        } else {
+          nextLassos.push(l);
+        }
+      } else {
+        const p1 = clipPolygonHalfPlane(l.points, x1, y1, x2, y2, true);
+        const p2 = clipPolygonHalfPlane(l.points, x1, y1, x2, y2, false);
+        const b1 = p1.length >= 3 ? getLassoBounds(p1) : { w: 0, h: 0 };
+        const b2 = p2.length >= 3 ? getLassoBounds(p2) : { w: 0, h: 0 };
+        if (p1.length >= 3 && p2.length >= 3 && b1.w > 8 && b1.h > 8 && b2.w > 8 && b2.h > 8) {
+          nextLassos.push(
+            { id: `${l.id}-A-${Date.now()}`, points: p1, name: l.name ? `${l.name} (A)` : undefined },
+            { id: `${l.id}-B-${Date.now()}`, points: p2, name: l.name ? `${l.name} (B)` : undefined }
+          );
+          changed = true;
+        } else {
+          nextLassos.push(l);
+        }
+      }
+    });
+
+    rects.forEach((r) => {
+      const rectPoly = [
+        { x: r.x, y: r.y },
+        { x: r.x + r.w, y: r.y },
+        { x: r.x + r.w, y: r.y + r.h },
+        { x: r.x, y: r.y + r.h }
+      ];
+      const p1 = clipPolygonHalfPlane(rectPoly, x1, y1, x2, y2, true);
+      const p2 = clipPolygonHalfPlane(rectPoly, x1, y1, x2, y2, false);
+      const b1 = p1.length >= 3 ? getLassoBounds(p1) : { w: 0, h: 0 };
+      const b2 = p2.length >= 3 ? getLassoBounds(p2) : { w: 0, h: 0 };
+      if (p1.length >= 3 && p2.length >= 3 && b1.w > 8 && b1.h > 8 && b2.w > 8 && b2.h > 8) {
+        nextLassos.push(
+          { id: `${r.id}-A-${Date.now()}`, points: p1, name: r.name ? `${r.name} (A)` : undefined },
+          { id: `${r.id}-B-${Date.now()}`, points: p2, name: r.name ? `${r.name} (B)` : undefined }
+        );
+        changed = true;
+      } else {
+        nextRects.push(r);
+      }
+    });
+
+    triggerSliceAnimation(x1, y1, x2, y2);
+    if (changed) {
+      pushHistory(nextRects, guides, texts, nextLassos);
+      setSelectedItem(null);
     }
   };
 
@@ -1203,7 +1447,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     ];
   };
 
-  const autoCaptureElements = () => {
+  const autoCaptureElements = (replaceAuto = false) => {
     if (!imageObj) return;
     const w = imageObj.width;
     const h = imageObj.height;
@@ -1429,24 +1673,52 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       name: `Element ${idx + 1}`
     }));
 
-    pushHistory(rects, guides, texts, [...lassos, ...newLassos]);
-    setMode('select');
+    const baseLassos = replaceAuto ? lassos.filter(l => !l.id.startsWith('auto-')) : lassos;
+    if (replaceAuto) {
+      setLassos([...baseLassos, ...newLassos]);
+    } else {
+      pushHistory(rects, guides, texts, [...baseLassos, ...newLassos]);
+      setMode('select');
+    }
+    setHasAutoCaptured(true);
     setSelectedItem({ id: newLassos[0].id, type: 'lasso' });
   };
 
-  const saveSections = async () => {
-    if (!imageObj) return;
-    
+  useEffect(() => {
+    if (!hasAutoCaptured || !imageObj) return;
+    const timer = setTimeout(() => {
+      autoCaptureElements(true);
+    }, 90);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line
+  }, [autoCaptureSplitGap, autoCaptureAlpha, autoCaptureMinSize]);
+
+  const detectDeviceOS = () => {
+    const ua = navigator.userAgent || '';
+    const platform = (navigator as any).userAgentData?.platform || navigator.platform || '';
+    let os: 'Windows' | 'macOS' | 'iOS' | 'Android' | 'Linux' = 'Linux';
+    let isMobile = false;
+
+    if (/android/i.test(ua)) {
+      os = 'Android';
+      isMobile = true;
+    } else if (/iPad|iPhone|iPod/i.test(ua) || (platform === 'MacIntel' && navigator.maxTouchPoints > 1)) {
+      os = 'iOS';
+      isMobile = true;
+    } else if (/Win/i.test(platform) || /Windows/i.test(ua)) {
+      os = 'Windows';
+    } else if (/Mac/i.test(platform) || /Macintosh/i.test(ua)) {
+      os = 'macOS';
+    }
+
+    const supportsFolderPicker = 'showDirectoryPicker' in window && !isMobile;
+    return { os, isMobile, supportsFolderPicker };
+  };
+
+  const getExportSections = () => {
+    if (!imageObj) return [];
     const sections: (Rect & { lassoPoints?: { x: number; y: number }[]; pixelMask?: { w: number; h: number; mask: Uint8Array } })[] = [];
-    if (mode === 'guide' && rects.length === 0 && lassos.length === 0) {
-      const vGuides = [0, ...guides.filter(g => g.type === 'v').map(g => g.pos).sort((a,b)=>a-b), imageObj.width];
-      const hGuides = [0, ...guides.filter(g => g.type === 'h').map(g => g.pos).sort((a,b)=>a-b), imageObj.height];
-      for (let i = 0; i < hGuides.length - 1; i++) {
-        for (let j = 0; j < vGuides.length - 1; j++) {
-          sections.push({ id: `grid-${i}-${j}`, x: vGuides[j], y: hGuides[i], w: vGuides[j+1] - vGuides[j], h: hGuides[i+1] - hGuides[i] });
-        }
-      }
-    } else if (mode === 'guide') {
+    if (mode === 'guide' || (rects.length === 0 && lassos.length === 0 && guides.length > 0)) {
       const vGuides = [0, ...guides.filter(g => g.type === 'v').map(g => g.pos).sort((a,b)=>a-b), imageObj.width];
       const hGuides = [0, ...guides.filter(g => g.type === 'h').map(g => g.pos).sort((a,b)=>a-b), imageObj.height];
       for (let i = 0; i < hGuides.length - 1; i++) {
@@ -1472,12 +1744,35 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         }
       });
     }
-    if (sections.length === 0) { alert('No sections to save!'); return; }
+    return sections;
+  };
+
+  const saveSections = () => {
+    if (!imageObj) return;
+    const sections = getExportSections();
+    if (sections.length === 0) {
+      setExportErrorMsg('No crop regions or guides found to export.');
+      setExportStatus('error');
+      setIsExportModalOpen(true);
+      return;
+    }
+    setExportErrorMsg('');
+    setExportStatus('idle');
+    setExportProgress({ current: 0, total: sections.length, fileName: '' });
+    setIsExportModalOpen(true);
+  };
+
+  const executeExport = async (useFolderPicker: boolean) => {
+    if (!imageObj) return;
+    const sections = getExportSections();
+    if (sections.length === 0) return;
 
     try {
-      const hasDirectoryPicker = 'showDirectoryPicker' in window;
       // @ts-ignore
-      const dirHandle = hasDirectoryPicker ? await window.showDirectoryPicker({ mode: 'readwrite' }) : null;
+      const dirHandle = useFolderPicker && 'showDirectoryPicker' in window ? await window.showDirectoryPicker({ mode: 'readwrite' }) : null;
+
+      setExportStatus('exporting');
+      setExportProgress({ current: 0, total: sections.length, fileName: 'Preparing...' });
 
       const saveBlob = async (blob: Blob, fileName: string) => {
         if (dirHandle) {
@@ -1494,7 +1789,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           a.click();
           document.body.removeChild(a);
           setTimeout(() => URL.revokeObjectURL(url), 1000);
-          await new Promise(r => setTimeout(r, 120));
+          await new Promise(r => setTimeout(r, 140));
         }
       };
       
@@ -1597,6 +1892,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           const blob = await new Promise<Blob | null>(res => hiddenCanvas.toBlob(res, 'image/png'));
           if (blob) {
             const fileName = s.name ? `${s.name}.png` : `${i+1}.png`;
+            setExportProgress({ current: saved + 1, total: sections.length, fileName });
             await saveBlob(blob, fileName);
             saved++;
           }
@@ -1635,15 +1931,22 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
               
               const finalBlob = new Blob([icoBuffer], { type: 'image/x-icon' });
               const fileName = s.name ? `${s.name}.ico` : `${i+1}.ico`;
+              setExportProgress({ current: saved + 1, total: sections.length, fileName });
               await saveBlob(finalBlob, fileName);
               saved++;
             }
           }
         }
       }
-      alert(`Successfully saved ${saved} files!`);
+      setExportProgress({ current: saved, total: sections.length, fileName: 'Complete' });
+      setExportStatus('done');
     } catch (err: any) {
-      if (err.name !== 'AbortError') alert('Error saving files: ' + err.message);
+      if (err.name === 'AbortError') {
+        setExportStatus('idle');
+      } else {
+        setExportErrorMsg(err.message || 'Export failed.');
+        setExportStatus('error');
+      }
     }
   };
 
@@ -1670,6 +1973,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       return mode === 'select' ? 'default' : 'crosshair';
     }
     if (mode === 'lasso') return dragState ? 'move' : 'crosshair';
+    if (mode === 'slice') return 'crosshair';
     if (draggingGuideId) return 'grabbing';
     if (hoverGuideId) return 'grab';
     return 'crosshair';
@@ -1973,6 +2277,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                   <li><strong>V</strong> : Select Tool</li>
                   <li><strong>R</strong> : Rectangle Tool</li>
                   <li><strong>L</strong> : Multi-Lasso Tool</li>
+                  <li><strong>K</strong> : Slice Tool</li>
                   <li><strong>T</strong> : Text Tool</li>
                   <li><strong>Space</strong> : Pan Tool</li>
                   <li><strong>Ctrl + Z</strong> : Undo</li>
@@ -2009,6 +2314,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                   </button>
                   <button className={`btn ${mode === 'lasso' ? 'active' : ''}`} onClick={() => setMode('lasso')} title="Multi-Lasso (L)">
                     <Lasso size={20} />
+                  </button>
+                  <button className={`btn ${mode === 'slice' ? 'active' : ''}`} onClick={() => setMode('slice')} title="Slice Tool (K)">
+                    <Scissors size={20} />
                   </button>
                   <button className={`btn ${mode === 'text' ? 'active' : ''}`} onClick={() => setMode('text')} title="Text Tool (T)">
                     <Type size={20} />
@@ -2149,17 +2457,21 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
               )}
 
               <div className="tool-section">
-                 <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', paddingBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', marginBottom: '4px' }}>
+                 <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', paddingBottom: '16px', borderBottom: '1px solid rgba(255,255,255,0.08)', marginBottom: '4px' }}>
                     <h3 style={{ fontSize: '1rem', display: 'flex', alignItems: 'center', gap: '8px' }}><Sparkles size={16} color="#D4FF00" /> Auto Capture (Lasso)</h3>
-                    <div className="grid-settings">
-                      <div className="grid-settings-col">
-                        <label>Bridge Split (px)</label>
-                        <input type="number" min="0" max="20" value={autoCaptureSplitGap} onChange={e => setAutoCaptureSplitGap(Math.max(0, parseInt(e.target.value) || 0))} />
+                    <div className="slider-row">
+                      <div className="slider-header">
+                        <span>Bridge Split (px)</span>
+                        <span className="slider-value">{autoCaptureSplitGap}px</span>
                       </div>
-                      <div className="grid-settings-col">
-                        <label>Alpha Cutoff</label>
-                        <input type="number" min="1" max="250" value={autoCaptureAlpha} onChange={e => setAutoCaptureAlpha(Math.min(250, Math.max(1, parseInt(e.target.value) || 50)))} />
+                      <input type="range" min="0" max="25" value={autoCaptureSplitGap} onChange={e => setAutoCaptureSplitGap(parseInt(e.target.value) || 0)} />
+                    </div>
+                    <div className="slider-row">
+                      <div className="slider-header">
+                        <span>Alpha Cutoff</span>
+                        <span className="slider-value">{autoCaptureAlpha}</span>
                       </div>
+                      <input type="range" min="1" max="240" value={autoCaptureAlpha} onChange={e => setAutoCaptureAlpha(parseInt(e.target.value) || 50)} />
                     </div>
                     <div className="grid-settings">
                       <div className="grid-settings-col">
@@ -2167,9 +2479,21 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                         <input type="number" min="1" value={autoCaptureMinSize} onChange={e => setAutoCaptureMinSize(Math.max(1, parseInt(e.target.value) || 1))} />
                       </div>
                     </div>
-                    <button className="btn btn-primary" onClick={autoCaptureElements} disabled={!imageObj}>
-                      Auto Capture Elements
-                    </button>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                      <button className="btn btn-primary" style={{ flex: 1 }} onClick={() => autoCaptureElements(false)} disabled={!imageObj}>
+                        Auto Capture
+                      </button>
+                      <button
+                        className={`btn ${mode === 'slice' ? 'btn-primary' : 'btn-dark'}`}
+                        style={{ padding: '0 14px' }}
+                        onClick={() => setMode(mode === 'slice' ? 'select' : 'slice')}
+                        disabled={!imageObj}
+                        title="Slice Tool (K) — Drag across a selection to split it"
+                      >
+                        <Scissors size={18} />
+                        <span>Slice</span>
+                      </button>
+                    </div>
                  </div>
                  <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                     <h3 style={{ fontSize: '1rem' }}>Auto Grid</h3>
@@ -2214,7 +2538,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                     Maximum Resolution Export
                   </label>
                 </div>
-                <button className="btn" onClick={() => { pushHistory([], [], [], []); setSelectedItem(null); }}>Clear All</button>
+                <button className="btn" onClick={() => { pushHistory([], [], [], []); setSelectedItem(null); setHasAutoCaptured(false); }}>Clear All</button>
                 <button className="btn btn-primary" style={{ background: '#00a0ff', color: '#ffffff' }} onClick={saveSections} disabled={(!imageSrc && !isPdf) || (rects.length === 0 && lassos.length === 0 && guides.length === 0)}>
                   Save Sections
                 </button>
@@ -2245,6 +2569,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           <button className={`btn ${mode === 'lasso' ? 'active' : ''}`} onClick={() => setMode('lasso')} title="Multi-Lasso">
             <Lasso size={18} />
           </button>
+          <button className={`btn ${mode === 'slice' ? 'active' : ''}`} onClick={() => setMode('slice')} title="Slice Tool">
+            <Scissors size={18} />
+          </button>
           <button className={`btn ${mode === 'text' ? 'active' : ''}`} onClick={() => setMode('text')} title="Text">
             <Type size={18} />
           </button>
@@ -2254,7 +2581,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           <button className={`btn ${mode === 'pan' ? 'active' : ''}`} onClick={() => setMode('pan')} title="Pan">
             <Hand size={18} />
           </button>
-          <button className="btn" onClick={autoCaptureElements} disabled={!imageObj} title="Auto Capture Transparent Elements" style={{ color: '#D4FF00' }}>
+          <button className="btn" onClick={() => autoCaptureElements(false)} disabled={!imageObj} title="Auto Capture Transparent Elements" style={{ color: '#D4FF00' }}>
             <Sparkles size={18} />
           </button>
           {selectedItem && (
@@ -2282,6 +2609,112 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
             <span>Save</span>
           </button>
         </nav>
+
+        {/* Export & Permission Modal */}
+        {isExportModalOpen && (() => {
+          const device = detectDeviceOS();
+          const pct = exportProgress.total > 0 ? Math.round((exportProgress.current / exportProgress.total) * 100) : 0;
+          return (
+            <div className="modal-overlay" onClick={() => { if (exportStatus !== 'exporting') setIsExportModalOpen(false); }}>
+              <div className="export-modal-card" onClick={(e) => e.stopPropagation()}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <h3 style={{ fontSize: '1.25rem', fontWeight: 700, margin: 0 }}>Export Cropped Sections</h3>
+                  {exportStatus !== 'exporting' && (
+                    <button
+                      className="btn btn-dark"
+                      style={{ width: '36px', height: '36px', padding: 0, borderRadius: '50%' }}
+                      onClick={() => setIsExportModalOpen(false)}
+                    >
+                      <X size={18} />
+                    </button>
+                  )}
+                </div>
+
+                <div className="device-badge">
+                  {device.isMobile ? <Smartphone size={16} /> : <Monitor size={16} />}
+                  <span>Detected: {device.os} {device.isMobile ? '(Mobile)' : '(Desktop)'}</span>
+                </div>
+
+                {exportStatus === 'idle' && (
+                  <>
+                    <div className="permission-box">
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 700, color: '#fff', marginBottom: '6px' }}>
+                        <ShieldCheck size={18} color="#D4FF00" />
+                        <span>{device.supportsFolderPicker ? 'Folder Write Permission' : 'Direct Download Mode'}</span>
+                      </div>
+                      {device.supportsFolderPicker ? (
+                        <span>
+                          Ready to export <strong>{exportProgress.total}</strong> {exportFormat.toUpperCase()} file(s). Click below to choose a destination folder and grant write permission, or download them individually.
+                        </span>
+                      ) : (
+                        <span>
+                          On <strong>{device.os}</strong>, your browser will download all <strong>{exportProgress.total}</strong> {exportFormat.toUpperCase()} file(s) directly to your Downloads / Files folder.
+                        </span>
+                      )}
+                    </div>
+
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                      {device.supportsFolderPicker ? (
+                        <>
+                          <button className="btn btn-primary" onClick={() => executeExport(true)}>
+                            <FolderOpen size={18} />
+                            <span>Grant Folder Access & Export</span>
+                          </button>
+                          <button className="btn btn-dark" onClick={() => executeExport(false)}>
+                            <Download size={18} />
+                            <span>Download Files Individually</span>
+                          </button>
+                        </>
+                      ) : (
+                        <button className="btn btn-primary" onClick={() => executeExport(false)}>
+                          <Download size={18} />
+                          <span>Allow & Start Export ({exportProgress.total})</span>
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {exportStatus === 'exporting' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.9rem', color: 'rgba(255,255,255,0.85)' }}>
+                      <span>Exporting: <strong>{exportProgress.fileName}</strong></span>
+                      <span>{exportProgress.current} / {exportProgress.total} ({pct}%)</span>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {exportStatus === 'done' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                    <div className="permission-box" style={{ borderColor: 'rgba(212, 255, 0, 0.35)', background: 'rgba(212, 255, 0, 0.08)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#D4FF00', fontWeight: 700, marginBottom: '4px' }}>
+                        <CheckCircle2 size={20} />
+                        <span>Export Complete!</span>
+                      </div>
+                      <span>Successfully exported {exportProgress.current} {exportFormat.toUpperCase()} file(s).</span>
+                    </div>
+                    <div className="progress-track">
+                      <div className="progress-fill" style={{ width: '100%' }} />
+                    </div>
+                    <button className="btn btn-primary" onClick={() => setIsExportModalOpen(false)}>Done</button>
+                  </div>
+                )}
+
+                {exportStatus === 'error' && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+                    <div className="permission-box" style={{ borderColor: 'rgba(255, 59, 48, 0.4)', color: '#ff8a80' }}>
+                      {exportErrorMsg || 'Something went wrong during export.'}
+                    </div>
+                    <button className="btn btn-dark" onClick={() => setIsExportModalOpen(false)}>Close</button>
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </>
   );
