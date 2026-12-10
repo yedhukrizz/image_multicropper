@@ -1,12 +1,12 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import './App.css';
 import * as pdfjsLib from 'pdfjs-dist';
-import { MousePointer2, Square, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw } from 'lucide-react';
+import { MousePointer2, Square, Lasso, Type, Grid3X3, Maximize, Trash2, Hand, Crop, Undo2, Redo2, PanelRight, PanelRightClose, Plus, X, Info, RefreshCcw, ZoomIn, ZoomOut, Download } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
-type Mode = 'select' | 'rect' | 'guide' | 'text' | 'pan';
+type Mode = 'select' | 'rect' | 'lasso' | 'guide' | 'text' | 'pan';
 type HandleType = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'r' | 'b' | 'l' | 'move';
 
 export interface Rect {
@@ -15,6 +15,12 @@ export interface Rect {
   y: number;
   w: number;
   h: number;
+  name?: string;
+}
+
+export interface LassoRegion {
+  id: string;
+  points: { x: number; y: number }[];
   name?: string;
 }
 
@@ -39,6 +45,7 @@ interface HistoryState {
   rects: Rect[];
   guides: Guide[];
   texts: TextNode[];
+  lassos: LassoRegion[];
 }
 
 interface HoverState {
@@ -49,10 +56,12 @@ interface HoverState {
 interface DragState {
   rectId?: string;
   textId?: string;
-  handle: HandleType | 'text-move';
+  lassoId?: string;
+  handle: HandleType | 'text-move' | 'lasso-move';
   startPos: { x: number, y: number };
   startRect?: Rect;
   startText?: TextNode;
+  startLasso?: LassoRegion;
 }
 
 export interface TabData {
@@ -87,18 +96,25 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const [snapshotImg, setSnapshotImg] = useState<string | null>(null);
   const [noAnim, setNoAnim] = useState(false);
   const [isPdfRendering, setIsPdfRendering] = useState(false);
-  const pageStatesRef = useRef<Record<number, { rects: Rect[], guides: Guide[], texts: TextNode[], history: HistoryState[], historyIndex: number }>>({});
+  const pageStatesRef = useRef<Record<number, { rects: Rect[], guides: Guide[], texts: TextNode[], lassos: LassoRegion[], history: HistoryState[], historyIndex: number }>>({});
   const [pendingTransitionReset, setPendingTransitionReset] = useState(false);
 
   const [activeTextId, setActiveTextId] = useState<string | null>(null);
   const [renamingRectId, setRenamingRectId] = useState<string | null>(null);
   
   const [mode, setMode] = useState<Mode>('select');
-  const [selectedItem, setSelectedItem] = useState<{ id: string, type: 'rect' | 'text' } | null>(null);
+  const [selectedItem, setSelectedItem] = useState<{ id: string, type: 'rect' | 'text' | 'lasso' } | null>(null);
   
   const [rects, setRects] = useState<Rect[]>([]);
+  const [lassos, setLassos] = useState<LassoRegion[]>([]);
   const [guides, setGuides] = useState<Guide[]>([]);
   const [texts, setTexts] = useState<TextNode[]>([]);
+  const [isDrawingLasso, setIsDrawingLasso] = useState(false);
+  const [currentLassoPoints, setCurrentLassoPoints] = useState<{ x: number; y: number }[]>([]);
+  const [guideOrientation, setGuideOrientation] = useState<'v' | 'h'>('v');
+
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{ dist: number; scale: number; midX: number; midY: number; panX: number; panY: number } | null>(null);
   
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -142,18 +158,19 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const [exportMode, setExportMode] = useState<'standard' | 'max'>('standard');
   const [icoSize, setIcoSize] = useState<number>(256);
 
-  const [history, setHistory] = useState<HistoryState[]>([{ rects: [], guides: [], texts: [] }]);
+  const [history, setHistory] = useState<HistoryState[]>([{ rects: [], guides: [], texts: [], lassos: [] }]);
   const [historyIndex, setHistoryIndex] = useState(0);
 
-  const pushHistory = useCallback((newRects: Rect[], newGuides: Guide[], newTexts: TextNode[]) => {
+  const pushHistory = useCallback((newRects: Rect[], newGuides: Guide[], newTexts: TextNode[], newLassos: LassoRegion[] = lassos) => {
     const newHistory = history.slice(0, historyIndex + 1);
-    newHistory.push({ rects: newRects, guides: newGuides, texts: newTexts });
+    newHistory.push({ rects: newRects, guides: newGuides, texts: newTexts, lassos: newLassos });
     setHistory(newHistory);
     setHistoryIndex(newHistory.length - 1);
     setRects(newRects);
     setGuides(newGuides);
     setTexts(newTexts);
-  }, [history, historyIndex]);
+    setLassos(newLassos);
+  }, [history, historyIndex, lassos]);
 
   const undo = () => {
     if (historyIndex > 0) {
@@ -162,6 +179,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       setRects(history[idx].rects);
       setGuides(history[idx].guides);
       setTexts(history[idx].texts);
+      setLassos(history[idx].lassos || []);
       setSelectedItem(null);
     }
   };
@@ -173,6 +191,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       setRects(history[idx].rects);
       setGuides(history[idx].guides);
       setTexts(history[idx].texts);
+      setLassos(history[idx].lassos || []);
       setSelectedItem(null);
     }
   };
@@ -183,6 +202,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       if (e.key.toLowerCase() === 'v') setMode('select');
       if (e.key.toLowerCase() === 'r') setMode('rect');
+      if (e.key.toLowerCase() === 'l') setMode('lasso');
       if (e.key.toLowerCase() === 't') setMode('text');
       if (e.key === 'Alt') setIsAltDown(true);
       if (e.code === 'Space' && !isSpaceDown) {
@@ -200,9 +220,11 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       }
       if ((e.key === 'Delete' || e.key === 'Backspace') && selectedItem) {
         if (selectedItem.type === 'rect') {
-          pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts);
+          pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts, lassos);
+        } else if (selectedItem.type === 'lasso') {
+          pushHistory(rects, guides, texts, lassos.filter(l => l.id !== selectedItem.id));
         } else {
-          pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id));
+          pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id), lassos);
         }
         setSelectedItem(null);
       }
@@ -269,13 +291,16 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     const loadPdfPages = async () => {
       if (!pdfDoc) return;
       
-      const neededPages = [pdfPageNum - 2, pdfPageNum - 1, pdfPageNum, pdfPageNum + 1, pdfPageNum + 2];
+      const isMobile = window.innerWidth <= 768;
+      const neededPages = isMobile
+        ? [pdfPageNum - 1, pdfPageNum, pdfPageNum + 1]
+        : [pdfPageNum - 2, pdfPageNum - 1, pdfPageNum, pdfPageNum + 1, pdfPageNum + 2];
       
       // Load pages sequentially so we don't spam the worker
       for (let p of neededPages) {
         if (p >= 1 && p <= pdfDoc.numPages && !pageCache[p]) {
           try {
-            const url = await renderPdfPage(pdfDoc, p, true);
+            const url = await renderPdfPage(pdfDoc, p, !isMobile);
             if (url) {
               setPageCache(prev => ({ ...prev, [p]: url }));
             }
@@ -360,7 +385,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
 
   const triggerTransition = (direction: 'next' | 'prev', newPageNum: number) => {
     // Save current page state
-    pageStatesRef.current[pdfPageNum] = { rects, guides, texts, history, historyIndex };
+    pageStatesRef.current[pdfPageNum] = { rects, guides, texts, lassos, history, historyIndex };
 
     const canvas = canvasRef.current;
     if (canvas) {
@@ -400,13 +425,15 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         setRects(nextState.rects);
         setGuides(nextState.guides);
         setTexts(nextState.texts);
+        setLassos(nextState.lassos || []);
         setHistory(nextState.history);
         setHistoryIndex(nextState.historyIndex);
       } else {
         setRects([]);
         setGuides([]);
         setTexts([]);
-        setHistory([{ rects: [], guides: [], texts: [] }]);
+        setLassos([]);
+        setHistory([{ rects: [], guides: [], texts: [], lassos: [] }]);
         setHistoryIndex(0);
       }
 
@@ -433,7 +460,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   useEffect(() => {
     drawCanvas();
     // eslint-disable-next-line
-  }, [imageObj, rects, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
+  }, [imageObj, rects, lassos, isDrawingLasso, currentLassoPoints, guides, isDrawing, currentMousePos, scale, panOffset, hoverGuideId, hoverState, dragState, texts, transitionState, selectedItem, isAltDown]);
 
   const drawCanvas = () => {
     const canvas = canvasRef.current;
@@ -578,6 +605,99 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       ctx.fillRect(x, y, w, h);
       ctx.strokeRect(x, y, w, h);
     }
+
+    // Draw saved multi-lasso regions
+    lassos.forEach((l, i) => {
+      if (l.points.length < 3) return;
+      const isSelected = selectedItem?.type === 'lasso' && selectedItem.id === l.id;
+      ctx.save();
+      if (isSelected) {
+        ctx.shadowColor = '#00a0ff';
+        ctx.shadowBlur = 20 / scale;
+        ctx.strokeStyle = '#00a0ff';
+      } else {
+        ctx.shadowBlur = 0;
+        ctx.strokeStyle = '#D4FF00';
+      }
+      ctx.lineWidth = isSelected ? 5 / scale : 3 / scale;
+      ctx.fillStyle = isSelected ? 'rgba(0, 160, 255, 0.22)' : 'rgba(212, 255, 0, 0.25)';
+
+      ctx.beginPath();
+      ctx.moveTo(l.points[0].x, l.points[0].y);
+      for (let p = 1; p < l.points.length; p++) {
+        ctx.lineTo(l.points[p].x, l.points[p].y);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Label badge at bounding box top-left
+      const minX = Math.min(...l.points.map(pt => pt.x));
+      const minY = Math.min(...l.points.map(pt => pt.y));
+      ctx.shadowBlur = 0;
+      ctx.fillStyle = isSelected ? '#00a0ff' : '#D4FF00';
+      const name = l.name || `Lasso ${i + 1}`;
+      ctx.font = `bold ${16 / scale}px Inter, sans-serif`;
+      ctx.textBaseline = 'top';
+      const textWidth = ctx.measureText(name).width;
+      ctx.fillRect(minX, minY - (24 / scale), textWidth + (16 / scale), 24 / scale);
+      ctx.fillStyle = isSelected ? '#fff' : '#000';
+      ctx.fillText(name, minX + (8 / scale), minY - (20 / scale));
+      ctx.restore();
+    });
+
+    // Draw in-progress lasso
+    if (isDrawingLasso && currentLassoPoints.length > 1) {
+      ctx.save();
+      ctx.strokeStyle = '#FF0055';
+      ctx.lineWidth = 3 / scale;
+      ctx.fillStyle = 'rgba(255, 0, 85, 0.18)';
+      ctx.beginPath();
+      ctx.moveTo(currentLassoPoints[0].x, currentLassoPoints[0].y);
+      for (let p = 1; p < currentLassoPoints.length; p++) {
+        ctx.lineTo(currentLassoPoints[p].x, currentLassoPoints[p].y);
+      }
+      ctx.stroke();
+      ctx.fillStyle = '#FF0055';
+      ctx.beginPath();
+      ctx.arc(currentLassoPoints[0].x, currentLassoPoints[0].y, 6 / scale, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  };
+
+  const isPointInPolygon = (pt: { x: number; y: number }, polygon: { x: number; y: number }[]) => {
+    let inside = false;
+    for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+      const xi = polygon[i].x, yi = polygon[i].y;
+      const xj = polygon[j].x, yj = polygon[j].y;
+      const intersect = ((yi > pt.y) !== (yj > pt.y)) && (pt.x < ((xj - xi) * (pt.y - yi)) / ((yj - yi) || 1e-9) + xi);
+      if (intersect) inside = !inside;
+    }
+    return inside;
+  };
+
+  const getLassoBounds = (points: { x: number; y: number }[]) => {
+    const xs = points.map(p => p.x);
+    const ys = points.map(p => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+  };
+
+  const zoomBy = (factor: number) => {
+    const container = containerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const cx = rect.width / 2;
+    const cy = rect.height / 2;
+    const canvasX = (cx - panOffset.x) / scale;
+    const canvasY = (cy - panOffset.y) / scale;
+    const newScale = Math.min(Math.max(scale * factor, 0.1), 10);
+    setScale(newScale);
+    setPanOffset({ x: cx - canvasX * newScale, y: cy - canvasY * newScale });
   };
 
   const getMousePos = (e: React.PointerEvent | React.MouseEvent) => {
@@ -595,6 +715,22 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!imageObj || transitionState !== 'idle') return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    // Two-finger pinch-to-zoom & pan on touch devices
+    if (activePointersRef.current.size === 2) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      pinchStartRef.current = { dist, scale, midX, midY, panX: panOffset.x, panY: panOffset.y };
+      setIsDrawing(false);
+      setIsDrawingLasso(false);
+      setIsPanning(false);
+      setDragState(null);
+      return;
+    }
+
     const pos = getMousePos(e);
     const touchHit = e.pointerType === 'touch';
     
@@ -626,7 +762,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         if (e.altKey) {
           const newId = Date.now().toString();
           activeRect = { ...rect, id: newId };
-          pushHistory([...rects, activeRect], guides, texts);
+          pushHistory([...rects, activeRect], guides, texts, lassos);
         }
         
         setSelectedItem({ id: activeRect.id, type: 'rect' });
@@ -638,9 +774,40 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         });
         return;
       }
+      const clickedLasso = [...lassos].reverse().find(l => l.points.length >= 3 && isPointInPolygon(pos, l.points));
+      if (clickedLasso) {
+        setSelectedItem({ id: clickedLasso.id, type: 'lasso' });
+        setDragState({
+          lassoId: clickedLasso.id,
+          handle: 'lasso-move',
+          startPos: pos,
+          startLasso: { ...clickedLasso, points: clickedLasso.points.map(p => ({ ...p })) }
+        });
+        return;
+      }
       setSelectedItem(null);
       setActiveTextId(null);
       setRenamingRectId(null);
+      return;
+    }
+
+    if (mode === 'lasso') {
+      const clickedLasso = [...lassos].reverse().find(l => l.points.length >= 3 && isPointInPolygon(pos, l.points));
+      if (clickedLasso) {
+        setSelectedItem({ id: clickedLasso.id, type: 'lasso' });
+        setDragState({
+          lassoId: clickedLasso.id,
+          handle: 'lasso-move',
+          startPos: pos,
+          startLasso: { ...clickedLasso, points: clickedLasso.points.map(p => ({ ...p })) }
+        });
+        return;
+      }
+      setSelectedItem(null);
+      setActiveTextId(null);
+      setRenamingRectId(null);
+      setIsDrawingLasso(true);
+      setCurrentLassoPoints([pos]);
       return;
     }
 
@@ -655,7 +822,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       } else {
         const newId = Date.now().toString();
         const newText: TextNode = { id: newId, x: pos.x, y: pos.y, text: '', bgColor: '#D4FF00', textColor: '#000000', fontSize: 24 };
-        pushHistory(rects, guides, [...texts, newText]);
+        pushHistory(rects, guides, [...texts, newText], lassos);
         setActiveTextId(newId);
         setSelectedItem({ id: newId, type: 'text' });
       }
@@ -671,7 +838,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           if (hovered.handle === 'move' && e.altKey) {
             const newId = Date.now().toString();
             activeRect = { ...rect, id: newId };
-            pushHistory([...rects, activeRect], guides, texts);
+            pushHistory([...rects, activeRect], guides, texts, lassos);
           }
           
           setSelectedItem({ id: activeRect.id, type: 'rect' });
@@ -695,15 +862,41 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       if (hovered) {
         setDraggingGuideId(hovered.id);
       } else {
-        const type: 'h' | 'v' = e.shiftKey ? 'h' : 'v';
+        const type: 'h' | 'v' = e.shiftKey ? 'h' : guideOrientation;
         const newGuides = [...guides, { id: Date.now().toString(), type, pos: type === 'h' ? pos.y : pos.x }];
-        pushHistory(rects, newGuides, texts);
+        pushHistory(rects, newGuides, texts, lassos);
       }
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!imageObj || transitionState !== 'idle') return;
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (activePointersRef.current.size === 2 && pinchStartRef.current) {
+      const pts = Array.from(activePointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const start = pinchStartRef.current;
+      const container = containerRef.current;
+      if (container && start.dist > 0) {
+        const rect = container.getBoundingClientRect();
+        const newScale = Math.min(Math.max(start.scale * (dist / start.dist), 0.1), 10);
+        const rawMidX = start.midX - rect.left;
+        const rawMidY = start.midY - rect.top;
+        const canvasX = (rawMidX - start.panX) / start.scale;
+        const canvasY = (rawMidY - start.panY) / start.scale;
+        const curMidX = midX - rect.left;
+        const curMidY = midY - rect.top;
+        setScale(newScale);
+        setPanOffset({ x: curMidX - canvasX * newScale, y: curMidY - canvasY * newScale });
+      }
+      return;
+    }
+
     const touchHit = e.pointerType === 'touch';
 
     if (isPanning) {
@@ -716,6 +909,26 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
 
     const pos = getMousePos(e);
     setCurrentMousePos(pos);
+
+    if (isDrawingLasso && mode === 'lasso') {
+      const last = currentLassoPoints[currentLassoPoints.length - 1];
+      const minStep = 4 / scale;
+      if (!last || Math.hypot(pos.x - last.x, pos.y - last.y) >= minStep) {
+        setCurrentLassoPoints(prev => [...prev, pos]);
+      }
+      return;
+    }
+
+    if ((mode === 'lasso' || mode === 'select') && dragState && dragState.lassoId && dragState.startLasso) {
+      const dx = pos.x - dragState.startPos.x;
+      const dy = pos.y - dragState.startPos.y;
+      setLassos(lassos.map(l =>
+        l.id === dragState.lassoId
+          ? { ...l, points: dragState.startLasso!.points.map(p => ({ x: p.x + dx, y: p.y + dy })) }
+          : l
+      ));
+      return;
+    }
 
     if (mode === 'rect' || mode === 'select') {
       if (dragState && dragState.rectId) {
@@ -766,11 +979,29 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchStartRef.current = null;
+    }
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
     if (isPanning) {
       setIsPanning(false);
+      return;
+    }
+    if (isDrawingLasso && mode === 'lasso') {
+      setIsDrawingLasso(false);
+      if (currentLassoPoints.length >= 3) {
+        const bounds = getLassoBounds(currentLassoPoints);
+        if (bounds.w > 10 && bounds.h > 10) {
+          const newId = Date.now().toString();
+          const newLasso: LassoRegion = { id: newId, points: currentLassoPoints };
+          pushHistory(rects, guides, texts, [...lassos, newLasso]);
+          setSelectedItem({ id: newId, type: 'lasso' });
+        }
+      }
+      setCurrentLassoPoints([]);
       return;
     }
     if (isDrawing && mode === 'rect') {
@@ -781,15 +1012,15 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       const h = Math.abs(currentMousePos.y - startPos.y);
       if (w > 10 && h > 10) {
         const newId = Date.now().toString();
-        pushHistory([...rects, { id: newId, x, y, w, h }], guides, texts);
+        pushHistory([...rects, { id: newId, x, y, w, h }], guides, texts, lassos);
         setSelectedItem({ id: newId, type: 'rect' });
       }
     } else if (dragState) {
       setDragState(null);
-      pushHistory(rects, guides, texts);
+      pushHistory(rects, guides, texts, lassos);
     } else if (draggingGuideId && mode === 'guide') {
       setDraggingGuideId(null);
-      pushHistory(rects, guides, texts);
+      pushHistory(rects, guides, texts, lassos);
     }
   };
 
@@ -835,10 +1066,11 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
     const file = e.target.files?.[0];
     if (file) {
       setRects([]);
+      setLassos([]);
       setGuides([]);
       setTexts([]);
       setSelectedItem(null);
-      setHistory([{ rects: [], guides: [], texts: [] }]);
+      setHistory([{ rects: [], guides: [], texts: [], lassos: [] }]);
       setHistoryIndex(0);
       setActiveTextId(null);
       setScale(1);
@@ -888,9 +1120,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   const saveSections = async () => {
     if (!imageObj) return;
     
-    const sections: Rect[] = [];
-    if (mode === 'rect' || mode === 'select') sections.push(...rects);
-    else {
+    const sections: (Rect & { lassoPoints?: { x: number; y: number }[] })[] = [];
+    if (mode === 'guide' && rects.length === 0 && lassos.length === 0) {
       const vGuides = [0, ...guides.filter(g => g.type === 'v').map(g => g.pos).sort((a,b)=>a-b), imageObj.width];
       const hGuides = [0, ...guides.filter(g => g.type === 'h').map(g => g.pos).sort((a,b)=>a-b), imageObj.height];
       for (let i = 0; i < hGuides.length - 1; i++) {
@@ -898,6 +1129,30 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
           sections.push({ id: `grid-${i}-${j}`, x: vGuides[j], y: hGuides[i], w: vGuides[j+1] - vGuides[j], h: hGuides[i+1] - hGuides[i] });
         }
       }
+    } else if (mode === 'guide') {
+      const vGuides = [0, ...guides.filter(g => g.type === 'v').map(g => g.pos).sort((a,b)=>a-b), imageObj.width];
+      const hGuides = [0, ...guides.filter(g => g.type === 'h').map(g => g.pos).sort((a,b)=>a-b), imageObj.height];
+      for (let i = 0; i < hGuides.length - 1; i++) {
+        for (let j = 0; j < vGuides.length - 1; j++) {
+          sections.push({ id: `grid-${i}-${j}`, x: vGuides[j], y: hGuides[i], w: vGuides[j+1] - vGuides[j], h: hGuides[i+1] - hGuides[i] });
+        }
+      }
+    } else {
+      sections.push(...rects);
+      lassos.forEach((l, idx) => {
+        if (l.points.length >= 3) {
+          const b = getLassoBounds(l.points);
+          sections.push({
+            id: l.id,
+            x: b.x,
+            y: b.y,
+            w: b.w,
+            h: b.h,
+            name: l.name || `Lasso ${idx + 1}`,
+            lassoPoints: l.points
+          });
+        }
+      });
     }
     if (sections.length === 0) { alert('No sections to save!'); return; }
 
@@ -963,7 +1218,18 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
         hiddenCanvas.width = sw;
         hiddenCanvas.height = sh;
         hCtx.clearRect(0, 0, sw, sh);
+        hCtx.save();
+        if (s.lassoPoints && s.lassoPoints.length >= 3) {
+          hCtx.beginPath();
+          hCtx.moveTo((s.lassoPoints[0].x - s.x) * exportMultiplier, (s.lassoPoints[0].y - s.y) * exportMultiplier);
+          for (let p = 1; p < s.lassoPoints.length; p++) {
+            hCtx.lineTo((s.lassoPoints[p].x - s.x) * exportMultiplier, (s.lassoPoints[p].y - s.y) * exportMultiplier);
+          }
+          hCtx.closePath();
+          hCtx.clip();
+        }
         hCtx.drawImage(sourceImage, sx, sy, sw, sh, 0, 0, sw, sh);
+        hCtx.restore();
         
         texts.forEach(t => {
            if (t.x >= s.x && t.x <= s.x + s.w && t.y >= s.y && t.y <= s.y + s.h) {
@@ -1064,6 +1330,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
       }
       return mode === 'select' ? 'default' : 'crosshair';
     }
+    if (mode === 'lasso') return dragState ? 'move' : 'crosshair';
     if (draggingGuideId) return 'grabbing';
     if (hoverGuideId) return 'grab';
     return 'crosshair';
@@ -1071,6 +1338,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
   
   const selectedTextNode = selectedItem?.type === 'text' ? texts.find(t => t.id === selectedItem.id) : null;
   const selectedRectNode = selectedItem?.type === 'rect' ? rects.find(r => r.id === selectedItem.id) : null;
+  const selectedLassoNode = selectedItem?.type === 'lasso' ? lassos.find(l => l.id === selectedItem.id) : null;
 
   return (
     <>
@@ -1337,6 +1605,22 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
               </div>
             )}
             <input type="file" accept="image/*,application/pdf" ref={fileInputRef} onChange={handleFileChange} style={{ display: 'none' }} />
+            {(imageSrc || isPdf) && imageObj && (
+              <div className="canvas-zoom-controls">
+                <button className="btn btn-dark" onClick={() => zoomBy(0.85)} title="Zoom Out">
+                  <ZoomOut size={16} />
+                </button>
+                <span style={{ fontSize: '0.75rem', fontWeight: 600, color: '#fff', minWidth: '42px', textAlign: 'center' }}>
+                  {Math.round(scale * 100)}%
+                </span>
+                <button className="btn btn-dark" onClick={() => zoomBy(1.18)} title="Zoom In">
+                  <ZoomIn size={16} />
+                </button>
+                <button className="btn btn-dark" onClick={() => animateToFit(imageObj.width, imageObj.height)} title="Fit to Screen">
+                  Fit
+                </button>
+              </div>
+            )}
           </main>
 
           <div className={`toolbar-wrapper ${!isAboutOpen ? 'collapsed' : ''}`}>
@@ -1349,6 +1633,7 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                 <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '8px', color: 'rgba(255, 255, 255, 0.7)', fontSize: '0.9rem' }}>
                   <li><strong>V</strong> : Select Tool</li>
                   <li><strong>R</strong> : Rectangle Tool</li>
+                  <li><strong>L</strong> : Multi-Lasso Tool</li>
                   <li><strong>T</strong> : Text Tool</li>
                   <li><strong>Space</strong> : Pan Tool</li>
                   <li><strong>Ctrl + Z</strong> : Undo</li>
@@ -1383,6 +1668,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                   <button className={`btn ${mode === 'rect' ? 'active' : ''}`} onClick={() => setMode('rect')} title="Rectangle (R)">
                     <Square size={20} />
                   </button>
+                  <button className={`btn ${mode === 'lasso' ? 'active' : ''}`} onClick={() => setMode('lasso')} title="Multi-Lasso (L)">
+                    <Lasso size={20} />
+                  </button>
                   <button className={`btn ${mode === 'text' ? 'active' : ''}`} onClick={() => setMode('text')} title="Text Tool (T)">
                     <Type size={20} />
                   </button>
@@ -1393,6 +1681,24 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                     <Hand size={20} />
                   </button>
                 </div>
+                {mode === 'guide' && (
+                  <div style={{ display: 'flex', gap: '8px', marginTop: '4px' }}>
+                    <button
+                      className={`btn ${guideOrientation === 'v' ? 'btn-primary' : 'btn-dark'}`}
+                      style={{ flex: 1, height: '36px', fontSize: '0.85rem' }}
+                      onClick={() => setGuideOrientation('v')}
+                    >
+                      Vertical
+                    </button>
+                    <button
+                      className={`btn ${guideOrientation === 'h' ? 'btn-primary' : 'btn-dark'}`}
+                      style={{ flex: 1, height: '36px', fontSize: '0.85rem' }}
+                      onClick={() => setGuideOrientation('h')}
+                    >
+                      Horizontal
+                    </button>
+                  </div>
+                )}
               </div>
               
               {selectedItem && (
@@ -1403,8 +1709,9 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                       className="btn" 
                       style={{ background: 'transparent', padding: '4px', color: 'var(--color-danger)' }}
                       onClick={() => {
-                        if (selectedItem.type === 'rect') pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts);
-                        else pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id));
+                        if (selectedItem.type === 'rect') pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts, lassos);
+                        else if (selectedItem.type === 'lasso') pushHistory(rects, guides, texts, lassos.filter(l => l.id !== selectedItem.id));
+                        else pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id), lassos);
                         setSelectedItem(null);
                       }}
                       title="Delete Item (Backspace)"
@@ -1483,6 +1790,22 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                         </div>
                     </div>
                   )}
+
+                  {selectedLassoNode && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginTop: '12px' }}>
+                       <div className="grid-settings-col">
+                           <label>Lasso Name</label>
+                           <input 
+                             type="text" 
+                             value={selectedLassoNode.name || ''} 
+                             placeholder={`Lasso ${lassos.findIndex(l => l.id === selectedLassoNode.id) + 1}`}
+                             onChange={(e) => {
+                               setLassos(lassos.map(l => l.id === selectedLassoNode.id ? { ...l, name: e.target.value } : l));
+                             }} 
+                           />
+                        </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1530,8 +1853,8 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
                     Maximum Resolution Export
                   </label>
                 </div>
-                <button className="btn" onClick={() => { pushHistory([], [], []); setSelectedItem(null); }}>Clear All</button>
-                <button className="btn btn-primary" style={{ background: '#00a0ff', color: '#ffffff' }} onClick={saveSections} disabled={(!imageSrc && !isPdf) || (rects.length === 0)}>
+                <button className="btn" onClick={() => { pushHistory([], [], [], []); setSelectedItem(null); }}>Clear All</button>
+                <button className="btn btn-primary" style={{ background: '#00a0ff', color: '#ffffff' }} onClick={saveSections} disabled={(!imageSrc && !isPdf) || (rects.length === 0 && lassos.length === 0 && guides.length === 0)}>
                   Save Sections
                 </button>
               </div>
@@ -1549,6 +1872,52 @@ function Editor({ isActive, onFileLoaded, tabsUI }: { isActive: boolean, onFileL
             </button>
           </div>
         </div>
+
+        {/* Mobile Bottom Dock */}
+        <nav className="mobile-bottom-bar" aria-label="Mobile tools">
+          <button className={`btn ${mode === 'select' ? 'active' : ''}`} onClick={() => setMode('select')} title="Select">
+            <MousePointer2 size={18} />
+          </button>
+          <button className={`btn ${mode === 'rect' ? 'active' : ''}`} onClick={() => setMode('rect')} title="Rectangle">
+            <Square size={18} />
+          </button>
+          <button className={`btn ${mode === 'lasso' ? 'active' : ''}`} onClick={() => setMode('lasso')} title="Multi-Lasso">
+            <Lasso size={18} />
+          </button>
+          <button className={`btn ${mode === 'text' ? 'active' : ''}`} onClick={() => setMode('text')} title="Text">
+            <Type size={18} />
+          </button>
+          <button className={`btn ${mode === 'guide' ? 'active' : ''}`} onClick={() => setMode('guide')} title="Guides">
+            <Grid3X3 size={18} />
+          </button>
+          <button className={`btn ${mode === 'pan' ? 'active' : ''}`} onClick={() => setMode('pan')} title="Pan">
+            <Hand size={18} />
+          </button>
+          {selectedItem && (
+            <button
+              className="btn"
+              style={{ color: 'var(--color-danger)' }}
+              onClick={() => {
+                if (selectedItem.type === 'rect') pushHistory(rects.filter(r => r.id !== selectedItem.id), guides, texts, lassos);
+                else if (selectedItem.type === 'lasso') pushHistory(rects, guides, texts, lassos.filter(l => l.id !== selectedItem.id));
+                else pushHistory(rects, guides, texts.filter(t => t.id !== selectedItem.id), lassos);
+                setSelectedItem(null);
+              }}
+              title="Delete Selected"
+            >
+              <Trash2 size={18} />
+            </button>
+          )}
+          <button
+            className="btn btn-save-mobile"
+            onClick={saveSections}
+            disabled={(!imageSrc && !isPdf) || (rects.length === 0 && lassos.length === 0 && guides.length === 0)}
+            title="Save Sections"
+          >
+            <Download size={16} />
+            <span>Save</span>
+          </button>
+        </nav>
       </div>
     </>
   );

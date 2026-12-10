@@ -49,11 +49,43 @@
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.8);
   border-radius: var(--radius-sm);
   touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .canvas-container canvas {
   touch-action: none;
   display: block;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.canvas-zoom-controls {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  background: rgba(20, 20, 20, 0.78);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 100px;
+}
+
+.canvas-zoom-controls .btn {
+  height: 34px;
+  min-width: 34px;
+  padding: 0 10px;
+  font-size: 0.85rem;
+}
+
+.mobile-bottom-bar {
+  display: none;
 }
 
 .upload-prompt {
@@ -763,5 +795,68 @@
   .modal-content {
     padding: 24px;
     width: 94%;
+  }
+
+  .toolbar input[type="number"],
+  .toolbar input[type="text"],
+  .toolbar select {
+    font-size: 16px;
+    padding: 12px 16px;
+  }
+
+  .canvas-zoom-controls {
+    left: 10px;
+    bottom: 10px;
+    padding: 4px;
+    gap: 4px;
+  }
+
+  .canvas-zoom-controls .btn {
+    height: 32px;
+    min-width: 32px;
+    padding: 0 8px;
+    font-size: 0.8rem;
+  }
+
+  .mobile-bottom-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    background: rgba(20, 20, 20, 0.9);
+    backdrop-filter: blur(20px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 20px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    flex-shrink: 0;
+    z-index: 90;
+  }
+
+  .mobile-bottom-bar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-bottom-bar .btn {
+    height: 40px;
+    min-width: 40px;
+    padding: 0 12px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.08);
+    color: rgba(255, 255, 255, 0.85);
+    flex-shrink: 0;
+  }
+
+  .mobile-bottom-bar .btn.active {
+    background: var(--color-accent);
+    color: #000;
+  }
+
+  .mobile-bottom-bar .btn-save-mobile {
+    margin-left: auto;
+    background: #00a0ff;
+    color: #fff;
+    font-size: 0.85rem;
+    padding: 0 14px;
   }
 }
